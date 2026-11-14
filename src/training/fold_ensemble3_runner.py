@@ -678,7 +678,7 @@ def _manifest(
         },
         "config_path": config["config_path"],
         "config_sha256": config["config_sha256"],
-        "implementation_compatibility_policy": "reviewed_ddinet_checkpoint_reader_fix_v1",
+        "implementation_compatibility_policy": "reviewed_checkpoint_reader_and_mfp_reporting_memory_fixes_v2",
         "task_file_sha256": config["protocol"]["sha256"],
         "protocol": {**config["protocol"], "tasks": config["tasks"]},
         "method": config["training"]["method"],

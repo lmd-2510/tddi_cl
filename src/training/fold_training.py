@@ -800,9 +800,10 @@ def run_fold_training(args, *, engine):
                         current = load_source_shard(
                             source_shard_root, member_id=args.member_id, task_id=task_id,
                             validation_fold=args.member_id, role="train", feature_columns=columns)
-                        validation_shard = load_source_shard(
-                            source_shard_root, member_id=args.member_id, task_id=task_id,
-                            validation_fold=args.member_id, role="validation", feature_columns=columns)
+                        if args.variant != "mfp_siamese_member" or task_cache_contract is not None:
+                            validation_shard = load_source_shard(
+                                source_shard_root, member_id=args.member_id, task_id=task_id,
+                                validation_fold=args.member_id, role="validation", feature_columns=columns)
                         if task_cache_contract is None:
                             validation = concatenate_task_arrays([
                                 load_source_shard(
@@ -1129,11 +1130,19 @@ def run_fold_training(args, *, engine):
                 root=root, all_oof=all_oof,
             ))
             reporting_timings["validation_export_seconds"] = time.perf_counter() - stage_started
+        if args.variant == "mfp_siamese_member":
+            # Reporting runs after all optimizer steps and validation exports.
+            # Drop the large fingerprint datasets before allocating test inputs.
+            del training, loader, val_loader, val_inputs, validation_model, validation
+            if args.method != "ewc":
+                del current_model
+            logger.log(f"task={task_id} released MFP training/validation model views before test")
         if not args.validation_only:
             stage_started = time.perf_counter()
             context.assert_unchanged()
+            test_columns = [] if args.variant == "mfp_siamese_member" else columns
             frame = load_split_frame(
-                args.test, columns, class_ids=list(seen_map),
+                args.test, test_columns, class_ids=list(seen_map),
                 include_metadata=True, meta_cols=DEFAULT_META_COLS,
             )
             test_metadata = {
@@ -1141,7 +1150,7 @@ def run_fold_training(args, *, engine):
                 for column in DEFAULT_META_COLS if column in frame.columns
             }
             test_values = _model_values(
-                frame[columns].to_numpy(dtype=np.float64), prep, columns, args.member_id,
+                frame[test_columns].to_numpy(dtype=np.float64), prep, columns, args.member_id,
                 variant=args.variant, metadata=test_metadata,
                 fingerprint_cache=prepared_fingerprint_cache,
             )
@@ -1256,7 +1265,11 @@ def run_fold_training(args, *, engine):
         previous, previous_map = model.cpu(), seen_map
         ider_old_model = None
         schedule_kwargs = {}
-        del optimizer, model, best_state, current, validation, retained, after, training, loader, val_loader, val_inputs
+        del optimizer, model, best_state, current, retained, after
+        if args.variant != "mfp_siamese_member":
+            del training, loader, val_loader, val_inputs, validation
+        elif args.method == "ewc":
+            del current_model
     report_root = root if not resume_path else root / "reports" / f"through_task_{stop}_{uuid.uuid4().hex}"
     report_root.mkdir(parents=True, exist_ok=True)
     _publish_csv(report_root / "metrics.csv", all_metrics)

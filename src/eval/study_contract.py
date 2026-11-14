@@ -12,12 +12,22 @@ CHECKPOINT_READER_HASHES = frozenset({
     "0d6c5208fc899c4b3a2795f50b2be3a3ab3ac154c539ab47f990a6c63b13cfc0",
 })
 
+# Only MFP post-training array lifetimes and test-column projection changed.
+# Training steps, RNG order, model inputs, labels and exported metrics match.
+MFP_REPORTING_MEMORY_HASHES = frozenset({
+    "28dd1b3087c983663f071c7a2d673711ab4ebd34d013a0d35cd8dc40b26aa0d5",
+    "4b435f529a406988ab00579ceb7e463fcb3d2c661c05770ace1cfd3f4eb926dc",
+})
+
 
 def compatible_implementation(implementation):
     result = dict(implementation)
     key = "training/replay_checkpoint.py"
     if result.get(key) in CHECKPOINT_READER_HASHES:
         result[key] = "reviewed_ddinet_checkpoint_reader_fix_v1"
+    key = "training/fold_training.py"
+    if result.get(key) in MFP_REPORTING_MEMORY_HASHES:
+        result[key] = "reviewed_mfp_reporting_memory_fix_v1"
     return result
 
 

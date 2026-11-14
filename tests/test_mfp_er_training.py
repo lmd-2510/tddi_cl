@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import weakref
 from zipfile import ZipFile
 
 import numpy as np
@@ -158,6 +159,26 @@ def test_mfp_cache_builder_reads_pair_columns_and_reuses_cache(tmp_path):
 @pytest.mark.parametrize("data", ["full_test"], indirect=True)
 @pytest.mark.parametrize("method", ["er", "agem", "ewc", "ider", "upcl"])
 def test_mfp_full_trajectory_resume_ensemble_and_zip(data, monkeypatch, tiny, method):
+    dataset_refs = []
+    original_dataset = engine.build_tensor_dataset
+    original_test_frame = fold_training.load_split_frame
+
+    def track_dataset(*args, **kwargs):
+        dataset = original_dataset(*args, **kwargs)
+        dataset_refs.append(weakref.ref(dataset))
+        return dataset
+
+    def metadata_only_test_frame(path, columns, **kwargs):
+        assert columns == []
+        if method != "ewc":
+            assert all(ref() is None for ref in dataset_refs)
+        frame = original_test_frame(path, columns, **kwargs)
+        full = original_test_frame(path, ["x", "y"], **kwargs)
+        pd.testing.assert_frame_equal(frame, full[frame.columns])
+        return frame
+
+    monkeypatch.setattr(engine, "build_tensor_dataset", track_dataset)
+    monkeypatch.setattr(fold_training, "load_split_frame", metadata_only_test_frame)
     records = {"B": "CCO"}
     for split, count in (("train", 534), ("validation", 534), ("test", 178)):
         records.update({f"{split}_{index}": "CC" for index in range(count)})
@@ -218,12 +239,23 @@ def test_mfp_full_trajectory_resume_ensemble_and_zip(data, monkeypatch, tiny, me
         script = Path(command[1]).name
         if script == "train_cil.py":
             args = engine.parse_args(command[2:])
-            if args.member_id == 0:
-                first = deepcopy(args)
-                first.stop_after_task = 0
-                fold_training.run_fold_training(first, engine=engine)
-                args.resume_fold_checkpoint = Path(args.outdir) / "checkpoints/task_0.pt"
-            fold_training.run_fold_training(args, engine=engine)
+            with monkeypatch.context() as patch:
+                if args.member_id == 0:
+                    # Simulate a completed member recorded before the RAM fix,
+                    # followed by new members and the shared offline ensemble.
+                    original_hash = fold_training.fold_file_sha256
+
+                    def old_implementation_hash(path):
+                        if Path(path).resolve() == Path(fold_training.__file__).resolve():
+                            return "28dd1b3087c983663f071c7a2d673711ab4ebd34d013a0d35cd8dc40b26aa0d5"
+                        return original_hash(path)
+
+                    patch.setattr(fold_training, "fold_file_sha256", old_implementation_hash)
+                    first = deepcopy(args)
+                    first.stop_after_task = 0
+                    fold_training.run_fold_training(first, engine=engine)
+                    args.resume_fold_checkpoint = Path(args.outdir) / "checkpoints/task_0.pt"
+                fold_training.run_fold_training(args, engine=engine)
         elif script == "ensemble_ue.py":
             with monkeypatch.context() as patch:
                 patch.setattr(sys, "argv", list(command[1:]))
