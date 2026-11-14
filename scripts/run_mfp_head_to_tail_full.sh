@@ -10,7 +10,9 @@ case "$METHOD" in
   er) METHOD_LABEL="ER" ;;
   agem) METHOD_LABEL="A-GEM" ;;
   ewc) METHOD_LABEL="EWC" ;;
-  *) echo "Usage: $0 {er|agem|ewc} {prepare|check|start|resume|status|follow|package}"; exit 2 ;;
+  ider) METHOD_LABEL="IDER" ;;
+  upcl) METHOD_LABEL="UPCL" ;;
+  *) echo "Usage: $0 {er|agem|ewc|ider|upcl} {prepare|check|start|resume|status|follow|package}"; exit 2 ;;
 esac
 CONFIG="$PROJECT_ROOT/configs/ordered_mfp_${METHOD}.json"
 TRAIN="$PROJECT_ROOT/data/train_extracted.parquet"
@@ -105,6 +107,12 @@ worker() {
     echo "[MEMORY] A-GEM task-uniform seeded memory, budget 27778/member, reference batch 256, gradient projection"
   elif [[ "$METHOD" == ewc ]]; then
     echo "[REGULARIZATION] CE + cumulative EWC lambda=1000; Fisher and parameter anchors; exemplar slots=0"
+  elif [[ "$METHOD" == ider ]]; then
+    echo "[MEMORY] Equal-class 27778/member; IDER samples 512 replay rows inside its loss"
+    echo "[METHOD] IDER adapter; a=0.5 b=0.4 c=0.5; uniform signal probability=1.0"
+  elif [[ "$METHOD" == upcl ]]; then
+    echo "[MEMORY] Equal-class 27778/member; current data + one full memory pass per epoch"
+    echo "[METHOD] UPCL frozen cosine prototype head; native latent=512; temperature=0.07"
   else
     echo "[MEMORY] Uniform reservoir 27778/member; epoch current/replay draws 1:1"
   fi
@@ -189,5 +197,5 @@ case "$ACTION" in
     postprocess "$(<"$run_home/output_root.txt")"
     ;;
   _worker) worker "$3" "$4" ;;
-  *) echo "Usage: $0 {er|agem|ewc} {prepare|check|start|resume|status|follow|package}"; exit 2 ;;
+  *) echo "Usage: $0 {er|agem|ewc|ider|upcl} {prepare|check|start|resume|status|follow|package}"; exit 2 ;;
 esac

@@ -227,6 +227,14 @@ def _load_locked_config(
             expected_training["agem_reference_batch_size"] = 256
         if mfp_method == "ewc":
             expected_training["ewc_lambda"] = 1000.0
+        if mfp_method == "ider":
+            expected_training.update(
+                loss_variant="ider", ider_weight_a=0.5, ider_weight_b=0.4,
+                ider_weight_c=0.5, ider_uniform_probability=1.0,
+                ider_replay_batch_size=MFP_SIAMESE_PAPER_BATCH_SIZE,
+            )
+        if mfp_method == "upcl":
+            expected_training.update(loss_variant="upcl", upcl_temperature=0.07)
     else:
         raise ValueError(f"Unsupported study model variant: {model_variant}")
     _keys(value["training"], set(expected_training), "training")
@@ -243,6 +251,10 @@ def _load_locked_config(
         elif mfp_method == "ewc":
             expected_replay.update(buffer_policy="ewc_no_examples_v1", ranking_policy="none",
                                    fraction=0.0, repeat_cap=1)
+        elif mfp_method in {"ider", "upcl"}:
+            # IDER samples memory inside its loss; UPCL visits the full memory.
+            # Neither method uses the generic fractional replay sampler.
+            expected_replay.update(fraction=0.0, repeat_cap=1)
         else:
             expected_replay.update(buffer_policy=ER_BUFFER_POLICY, ranking_policy=ER_RANKING_POLICY,
                                    fraction=0.5, repeat_cap=1)
@@ -259,7 +271,7 @@ def _load_locked_config(
     allowed_buffer_policies = (expected_replay["buffer_policy"],) if model_variant == "mfp_siamese_member" else BUFFER_POLICIES
     if replay["buffer_policy"] not in allowed_buffer_policies:
         raise ValueError(f"replay.buffer_policy must be one of {allowed_buffer_policies}.")
-    zero_replay = model_variant == "mfp_siamese_member" and mfp_method in {"agem", "ewc"} and replay["fraction"] == 0.0
+    zero_replay = model_variant == "mfp_siamese_member" and mfp_method in {"agem", "ewc", "ider", "upcl"} and replay["fraction"] == 0.0
     if not zero_replay and (not isinstance(replay["fraction"], (int, float)) or not 0.0 < float(replay["fraction"]) < 1.0):
         raise ValueError("replay.fraction must be in (0,1).")
     if type(replay["repeat_cap"]) is not int or replay["repeat_cap"] <= 0:

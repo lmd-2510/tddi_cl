@@ -29,9 +29,11 @@ from src.models.mfp_siamese_member import (
 from src.training import fold_training, train_cil as engine
 from src.training.fold_ensemble3_full import load_full_config, execute_full
 from src.training.fold_run_setup import member_command
+from src.methods.ider import attach_ider_adapter, ider_forward
+from src.methods.upcl import enable_upcl_prototype_head
 
 
-@pytest.mark.parametrize("method", ["er", "agem", "ewc"])
+@pytest.mark.parametrize("method", ["er", "agem", "ewc", "ider", "upcl"])
 def test_mfp_recipe_and_production_model(tmp_path, monkeypatch, method):
     monkeypatch.setenv("CIL_MFP_FINGERPRINT_CACHE", str(tmp_path / "mfp-cache"))
     config = load_full_config(f"configs/ordered_mfp_{method}.json")
@@ -46,32 +48,49 @@ def test_mfp_recipe_and_production_model(tmp_path, monkeypatch, method):
         assert args.agem_reference_batch_size == 256
         assert config["replay"]["buffer_policy"] == "agem_task_uniform_v1"
         assert config["replay"]["fraction"] == 0
-    else:
+    elif method == "ewc":
         assert args.ewc_lambda == 1000
         assert args.fold_member_budget == args.fold_global_budget == 0
         assert config["budget_policy"] == "no_exemplar_memory"
         assert config["replay"]["buffer_policy"] == "ewc_no_examples_v1"
         assert config["replay"]["fraction"] == 0
+    else:
+        assert args.loss_variant == method
+        assert args.fold_member_budget == 27778
+        assert config["replay"]["buffer_policy"] == "equal_class_fixed_budget"
+        assert config["replay"]["fraction"] == 0
+        if method == "ider":
+            assert (args.ider_weight_a, args.ider_weight_b, args.ider_weight_c) == (.5, .4, .5)
+            assert args.ider_uniform_probability == 1 and args.ider_replay_batch_size == 512
+        else:
+            assert args.upcl_temperature == .07
     assert args.mfp_fingerprint_cache == tmp_path / "mfp-cache"
     fold_training.validate_fold_options(args)
     model = engine.expand_model_for_seen_classes(
         None, None, {raw: raw for raw in range(178)},
         variant=args.variant, input_dim=4096, dropout=.3, activation="relu", norm="none", method=method,
+        active_class_indices=tuple(range(38)),
     )
     assert model.config.drug_input_dim == 2048
     assert model.config.singleton_batchnorm_policy == MFP_SIAMESE_SINGLETON_BN_POLICY
     optimizer = engine.make_optimizer(model, args)
     assert type(optimizer) is torch.optim.Adam
-    logits = model(torch.randn(1, 4096))
+    features = torch.randn(1, 4096)
+    logits = ider_forward(model, features) if method == "ider" else model(features)
     assert logits.shape == (1, 178) and torch.isfinite(logits).all()
     logits.sum().backward()
     assert model.encoder[0].weight.grad is not None
+    if method == "ider":
+        assert model.ider_adapter.projection.weight.grad is not None
+    if method == "upcl":
+        assert model.classifier_head.in_features == 512
+        assert not model.classifier_head.weight.requires_grad
     manifest = engine.model_manifest(args)
     assert manifest["variant"] == "mfp_siamese_member"
     assert manifest["shared_encoder"]["dimensions"] == [2048, 512, 256]
 
 
-@pytest.mark.parametrize("method", ["er", "agem", "ewc"])
+@pytest.mark.parametrize("method", ["er", "agem", "ewc", "ider", "upcl"])
 @pytest.mark.parametrize("field,value", [("fraction", .25), ("repeat_cap", 7)])
 def test_mfp_config_rejects_inconsistent_memory_recipe(tmp_path, method, field, value):
     config = json.loads(Path(f"configs/ordered_mfp_{method}.json").read_text())
@@ -82,7 +101,7 @@ def test_mfp_config_rejects_inconsistent_memory_recipe(tmp_path, method, field, 
         load_full_config(path)
 
 
-@pytest.mark.parametrize("method", ["er", "agem", "ewc"])
+@pytest.mark.parametrize("method", ["er", "agem", "ewc", "ider", "upcl"])
 def test_mfp_launcher_worker_dispatches_method_and_postprocess(tmp_path, method):
     bash = Path("C:/Program Files/Git/bin/bash.exe") if sys.platform == "win32" else shutil.which("bash")
     if not bash or not Path(bash).is_file():
@@ -137,7 +156,7 @@ def test_mfp_cache_builder_reads_pair_columns_and_reuses_cache(tmp_path):
 
 
 @pytest.mark.parametrize("data", ["full_test"], indirect=True)
-@pytest.mark.parametrize("method", ["er", "agem", "ewc"])
+@pytest.mark.parametrize("method", ["er", "agem", "ewc", "ider", "upcl"])
 def test_mfp_full_trajectory_resume_ensemble_and_zip(data, monkeypatch, tiny, method):
     records = {"B": "CCO"}
     for split, count in (("train", 534), ("validation", 534), ("test", 178)):
@@ -153,10 +172,16 @@ def test_mfp_full_trajectory_resume_ensemble_and_zip(data, monkeypatch, tiny, me
     def expand(previous, previous_map, class_map, **kwargs):
         assert kwargs["variant"] == "mfp_siamese_member" and kwargs["input_dim"] == 4096
         model = MFPSiameseMember(MFPSiameseMemberConfig(
-            encoder_hidden_dim=8, drug_latent_dim=4, classifier_hidden_dim=8,
+            # Keep UPCL's real 512-wide representation: a square 178-wide
+            # surrogate unnecessarily stresses float32 orthogonalisation.
+            encoder_hidden_dim=8, drug_latent_dim=4, classifier_hidden_dim=512 if method == "upcl" else 8,
             num_classes=len(class_map), dropout=0,
             singleton_batchnorm_policy=MFP_SIAMESE_SINGLETON_BN_POLICY,
         ))
+        if method == "ider":
+            attach_ider_adapter(model, active_class_indices=kwargs["active_class_indices"])
+        elif method == "upcl":
+            enable_upcl_prototype_head(model)
         if previous is not None:
             model.load_state_dict(previous.state_dict())
         return model
@@ -216,7 +241,8 @@ def test_mfp_full_trajectory_resume_ensemble_and_zip(data, monkeypatch, tiny, me
         assert state["contract"]["model"]["variant"] == "mfp_siamese_member"
         assert state["contract"]["optimizer"] == "Adam_new_each_task"
         assert state["model_state"]["head.weight"].shape[0] == 178
-        memory_policy = {"er": "reservoir_uniform_v1", "agem": "agem_task_uniform_v1", "ewc": "ewc_no_examples_v1"}
+        memory_policy = {"er": "reservoir_uniform_v1", "agem": "agem_task_uniform_v1", "ewc": "ewc_no_examples_v1",
+                         "ider": "equal_class_fixed_budget", "upcl": "equal_class_fixed_budget"}
         assert state["buffer_state"]["metadata"]["policy"] == memory_policy[method]
         if method == "agem":
             assert state["contract"]["sampler"]["replay_fraction"] == 0
@@ -230,6 +256,16 @@ def test_mfp_full_trajectory_resume_ensemble_and_zip(data, monkeypatch, tiny, me
             assert fisher and all(torch.isfinite(tensor).all() for tensor in fisher.values())
             assert not any(key.endswith(("running_mean", "running_var", "num_batches_tracked")) for key in fisher)
             assert all(task["memory_after"] == 0 for task in state["progress"]["task_summaries"])
+        if method == "ider":
+            assert "ider_adapter.label_projection.0.weight" in state["model_state"]
+            audit = json.loads((root / f"member_{member}/task_1/input_audit.json").read_text())
+            assert audit["replay_ids_before"] and not audit["sampler_replay_ids_before"]
+        if method == "upcl":
+            prototypes = state["method_state"]["upcl"]
+            assert prototypes["assigned"].all()
+            torch.testing.assert_close(state["model_state"]["head.weight"], prototypes["prototypes"])
+            torch.testing.assert_close(prototypes["prototypes"] @ prototypes["prototypes"].T,
+                                       torch.eye(178), atol=1e-5, rtol=1e-5)
         assert state["contract"]["mfp_fingerprint_manifest_sha256"]
     if method == "agem":
         assert reference_shapes
