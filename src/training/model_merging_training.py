@@ -279,7 +279,7 @@ def _train_expert(
     return model, best_state, epoch_rows
 
 
-def run_model_merging_member(args, *, engine) -> None:
+def run_model_merging_member(args, *, engine, expert_trainer=None) -> None:
     if args.method not in {TASK_ARITHMETIC_METHOD, TIES_METHOD, OPCM_METHOD, MAGMAX_METHOD}:
         raise ValueError(f"Unsupported model-merging method: {args.method}")
     ddinet = args.variant == "ddinet_multiclass_cil"
@@ -303,9 +303,11 @@ def run_model_merging_member(args, *, engine) -> None:
             args.ddinet_fingerprint_cache, expected_config=DDINetFingerprintConfig(),
         )
     root = Path(args.outdir)
-    if root.exists():
+    if root.exists() and expert_trainer is None:
         raise FileExistsError(f"Model-merging output already exists; never overwrite: {root}")
-    root.mkdir(parents=True)
+    root.mkdir(parents=True, exist_ok=expert_trainer is not None)
+    train_expert = _train_expert if expert_trainer is None else expert_trainer
+    save_expert = torch.save if expert_trainer is None else expert_trainer.save
     set_configured_seeds(resolve_seed_configuration(args.seed, args.member_id))
     device = engine.resolve_device(args.device)
     columns = load_feature_columns(args.feature_cols)
@@ -318,7 +320,8 @@ def run_model_merging_member(args, *, engine) -> None:
         args.fold_manifest,
         source_paths={"train": args.train, "validation": args.validation, "test": args.test},
     )
-    tasks = validate_fold_task_spec(engine.load_task_spec(args.task_file), context)
+    task_spec = engine.load_task_spec(args.task_file)
+    tasks = validate_fold_task_spec(task_spec, context)
     global_map = build_global_class_map(raw for task in tasks for raw in task["classes"])
     _log(
         f"fold_ready member={args.member_id} tasks={len(tasks)} "
@@ -398,7 +401,7 @@ def run_model_merging_member(args, *, engine) -> None:
             if magmax_mode
             else f"frozen_fold_fixed_head_{args.method}_independent_experts_v1"
         ),
-        "protocol": "head_to_tail",
+        "protocol": task_spec["protocol"],
         "task_layout": [len(task["classes"]) for task in tasks],
         "head_policy": "task_owned_fixed_head_rows_v1",
         "merge_scope": "learned_backbone_parameters_only_v1",
@@ -484,7 +487,7 @@ def run_model_merging_member(args, *, engine) -> None:
         base_state = None
         sequential_state: dict[str, torch.Tensor] | None = pretrained_reference_state
     else:
-        _, base_state, base_epochs = _train_expert(
+        _, base_state, base_epochs = train_expert(
             args,
             task_id=0,
             engine=engine,
@@ -496,12 +499,12 @@ def run_model_merging_member(args, *, engine) -> None:
             device=device,
         )
         epochs_by_task["0"] = base_epochs
-        torch.save({"model_state": base_state, "task_id": 0}, root / "experts" / "task_0.pt")
+        save_expert({"model_state": base_state, "task_id": 0}, root / "experts" / "task_0.pt")
         _log("expert_saved task=0 path=experts/task_0.pt")
         for task in tasks[1:]:
             task_id = int(task["task_id"])
             owned_rows = [global_map[c] for c in task["classes"]]
-            _, expert_state, epoch_rows = _train_expert(
+            _, expert_state, epoch_rows = train_expert(
                 args,
                 task_id=task_id,
                 engine=engine,
@@ -514,10 +517,10 @@ def run_model_merging_member(args, *, engine) -> None:
             )
             experts[task_id] = expert_state
             epochs_by_task[str(task_id)] = epoch_rows
-            torch.save({"model_state": expert_state, "task_id": task_id, "owned_rows": owned_rows}, root / "experts" / f"task_{task_id}.pt")
+            save_expert({"model_state": expert_state, "task_id": task_id, "owned_rows": owned_rows}, root / "experts" / f"task_{task_id}.pt")
             _log(f"expert_saved task={task_id} path=experts/task_{task_id}.pt")
 
-    if mfp and not (opcm_mode or magmax_mode):
+    if (mfp or expert_trainer is not None) and not (opcm_mode or magmax_mode):
         train_data.clear()
         validation_data.clear()
         _log("released expert training/validation arrays before test")
@@ -560,7 +563,7 @@ def run_model_merging_member(args, *, engine) -> None:
             else:
                 assert sequential_state is not None
                 initial_state = sequential_state
-            _, expert_state, epoch_rows = _train_expert(
+            _, expert_state, epoch_rows = train_expert(
                 args,
                 task_id=task_id,
                 engine=engine,
@@ -577,7 +580,7 @@ def run_model_merging_member(args, *, engine) -> None:
                 # Keep the raw sequential checkpoint for the next task;
                 # MagMax's merged model is not the fine-tuning initializer.
                 sequential_state = expert_state
-            torch.save(
+            save_expert(
                 {"model_state": expert_state, "task_id": task_id, "owned_rows": owned_rows},
                 root / "experts" / f"task_{task_id}.pt",
             )
@@ -587,7 +590,7 @@ def run_model_merging_member(args, *, engine) -> None:
             )
             if base_state is None:
                 base_state = expert_state
-            if mfp:
+            if mfp or expert_trainer is not None:
                 train_data.clear()
                 validation_data.clear()
                 _log(f"released expert training/validation arrays task={task_id} before merge")
