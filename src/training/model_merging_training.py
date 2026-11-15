@@ -34,6 +34,8 @@ from src.data.fold_preprocessing import load_fold_preprocessing
 from src.data.source_shard_cache import load_source_shard
 from src.data.ddinet_fingerprints import DDINetFingerprintConfig, load_ddinet_fingerprint_cache
 from src.models.ddinet_member import DDINET_PAIR_INPUT_DIM
+from src.data.morgan_fingerprints import MorganFingerprintConfig, load_morgan_fingerprint_cache
+from src.models.mfp_siamese_member import MFP_SIAMESE_PAIR_DIM
 from src.data.stratified_folds import fold_file_sha256
 from src.eval.metrics import compute_classification_metrics
 from src.methods.model_merging import (
@@ -76,9 +78,10 @@ def _load_task_arrays(args, *, context, prep, columns, task_classes, role: str, 
         # immutable test split through the ordinary split loader and attach
         # the same identity metadata used by fold evaluation/export.
         source_kind = "test_parquet"
+        test_columns = [] if args.variant == "mfp_siamese_member" else columns
         frame = load_split_frame(
             args.test,
-            columns,
+            test_columns,
             class_ids=list(task_classes),
             include_metadata=True,
             meta_cols=DEFAULT_META_COLS,
@@ -99,7 +102,7 @@ def _load_task_arrays(args, *, context, prep, columns, task_classes, role: str, 
         metadata["source_row_index"] = np.arange(len(frame), dtype=np.int64)
         metadata["fold_id"] = np.full(len(frame), -1, dtype=np.int16)
         arrays = DDIBatchArrays(
-            features=frame[columns].to_numpy(dtype=np.float64, copy=False),
+            features=frame[test_columns].to_numpy(dtype=np.float64, copy=False),
             labels=frame["class"].to_numpy(dtype=np.int64, copy=False),
             metadata=metadata,
         )
@@ -280,6 +283,17 @@ def run_model_merging_member(args, *, engine) -> None:
     if args.method not in {TASK_ARITHMETIC_METHOD, TIES_METHOD, OPCM_METHOD, MAGMAX_METHOD}:
         raise ValueError(f"Unsupported model-merging method: {args.method}")
     ddinet = args.variant == "ddinet_multiclass_cil"
+    mfp = args.variant == "mfp_siamese_member"
+    if mfp:
+        if args.mfp_fingerprint_cache is None:
+            raise ValueError("MFP merging requires --mfp-fingerprint-cache.")
+        if args.preprocessing_policy != "raw_identity" or args.norm != "none" or args.activation != "relu":
+            raise ValueError("MFP merging requires raw_identity preprocessing, norm none and ReLU.")
+        args._merging_fingerprint_cache = load_morgan_fingerprint_cache(
+            args.mfp_fingerprint_cache,
+            expected_config=MorganFingerprintConfig(n_bits=2048, consumer="mfp_siamese"),
+        )
+    model_input_dim = MFP_SIAMESE_PAIR_DIM if mfp else DDINET_PAIR_INPUT_DIM if ddinet else None
     if ddinet:
         if args.ddinet_fingerprint_cache is None:
             raise ValueError("DDINet merging requires --ddinet-fingerprint-cache.")
@@ -359,6 +373,21 @@ def run_model_merging_member(args, *, engine) -> None:
                              "data/ddinet_fingerprints.py", "eval/metrics.py")
             },
         }
+    elif mfp:
+        ddinet_config = {
+            "model": engine.model_manifest(args),
+            "arguments": {key: str(value) if isinstance(value, Path) else value
+                          for key, value in vars(args).items() if not key.startswith("_")},
+            "mfp_fingerprint_manifest_sha256": fold_file_sha256(
+                Path(args.mfp_fingerprint_cache) / "manifest.json"),
+            "git": engine._git_state(engine.PROJECT_ROOT),
+            "implementation_sha256": {
+                name: fold_file_sha256(engine.PROJECT_ROOT / "src" / name)
+                for name in ("training/train_cil.py", "training/model_merging_training.py",
+                             "models/mfp_siamese_member.py", "methods/model_merging.py",
+                             "data/morgan_fingerprints.py", "data/ddinet_fingerprints.py", "eval/metrics.py")
+            },
+        }
     _dump_json(root / "run_config.json", {
         **ddinet_config,
         "method": args.method,
@@ -433,7 +462,7 @@ def run_model_merging_member(args, *, engine) -> None:
     if opcm_mode or magmax_mode:
         reference_model = engine.expand_model_for_seen_classes(
             None, None, global_map,
-            variant=args.variant, input_dim=DDINET_PAIR_INPUT_DIM if ddinet else len(columns), dropout=args.dropout,
+            variant=args.variant, input_dim=model_input_dim or len(columns), dropout=args.dropout,
             activation=args.activation, norm=args.norm, method=args.method if ddinet else None,
             active_class_indices=list(range(len(global_map))),
         )
@@ -488,6 +517,10 @@ def run_model_merging_member(args, *, engine) -> None:
             torch.save({"model_state": expert_state, "task_id": task_id, "owned_rows": owned_rows}, root / "experts" / f"task_{task_id}.pt")
             _log(f"expert_saved task={task_id} path=experts/task_{task_id}.pt")
 
+    if mfp and not (opcm_mode or magmax_mode):
+        train_data.clear()
+        validation_data.clear()
+        _log("released expert training/validation arrays before test")
     args._merging_task_id = 0
     test_values, test_labels, test_metadata = _load_task_arrays(
         args, context=context, prep=prep, columns=columns,
@@ -561,7 +594,7 @@ def run_model_merging_member(args, *, engine) -> None:
         )
         model = engine.expand_model_for_seen_classes(
             None, None, global_map,
-            variant=args.variant, input_dim=DDINET_PAIR_INPUT_DIM if ddinet else len(columns), dropout=args.dropout,
+            variant=args.variant, input_dim=model_input_dim or len(columns), dropout=args.dropout,
             activation=args.activation, norm=args.norm, method=args.method if ddinet else None,
             active_class_indices=[global_map[c] for task in tasks[: boundary + 1] for c in task["classes"]],
         ).to(device)
@@ -665,7 +698,7 @@ def run_model_merging_member(args, *, engine) -> None:
             )
             merged_state = result.state_dict
             merge_audit = result.audit
-        if ddinet:
+        if ddinet or mfp:
             merge_audit["model"] = engine.model_manifest(args)
         seen_rows = [row for task_id in range(boundary + 1) for row in rows_by_task[task_id]]
         seen_raw = [raw for raw, index in global_map.items() if index in set(seen_rows)]

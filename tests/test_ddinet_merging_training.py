@@ -7,6 +7,8 @@ import torch
 
 from tests.test_fold_training import data, tiny, cli
 from src.data.ddinet_fingerprints import build_ddinet_fingerprint_cache
+from src.data.morgan_fingerprints import MorganFingerprintConfig
+from src.models.mfp_siamese_member import MFPSiameseMember, MFPSiameseMemberConfig, MFP_SIAMESE_SINGLETON_BN_POLICY
 from src.data.fold_preprocessing import prepare_fold_preprocessing, save_fold_preprocessing
 from src.models.ddinet_member import DDINetMember, DDINetMemberConfig, DDINET_SINGLETON_BN_POLICY
 from src.models.tddi_paper_member import TDDIPaperMember, TDDIPaperMemberConfig
@@ -18,17 +20,27 @@ from src.training.replay_checkpoint import fold_state_digest
 
 @pytest.mark.parametrize("data", ["full_test"], indirect=True)
 @pytest.mark.parametrize("method", ["task_arithmetic", "ties", "opcm", "magmax"])
-@pytest.mark.parametrize("variant", ["ddinet_multiclass_cil", "tddi_paper_member"])
+@pytest.mark.parametrize("variant", ["ddinet_multiclass_cil", "tddi_paper_member", "mfp_siamese_member"])
 def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, method, variant):
     ddinet = variant == "ddinet_multiclass_cil"
+    mfp = variant == "mfp_siamese_member"
+    if mfp and method not in {"task_arithmetic", "ties"}:
+        pytest.skip("MFP full-run recipes cover Task Arithmetic and TIES.")
     cache_root = data["root"] / "fingerprints"
     records = {"B": "CCO"}
     for split, count in (("train", 534), ("validation", 534), ("test", 178)):
         records.update({f"{split}_{index}": "CC" for index in range(count)})
-    build_ddinet_fingerprint_cache(cache_root, records)
+    fingerprint_config = MorganFingerprintConfig(n_bits=2048, consumer="mfp_siamese") if mfp else None
+    build_ddinet_fingerprint_cache(cache_root, records, **({"config": fingerprint_config} if mfp else {}))
     monkeypatch.setattr(merging, "DEFAULT_META_COLS", ["drugid-drug_a", "drugid-drug_b"])
 
     def expand(previous, previous_map, class_map, **kwargs):
+        if mfp:
+            assert kwargs["input_dim"] == 4096
+            return MFPSiameseMember(MFPSiameseMemberConfig(
+                encoder_hidden_dim=8, drug_latent_dim=4, classifier_hidden_dim=8, dropout=0.0,
+                singleton_batchnorm_policy=MFP_SIAMESE_SINGLETON_BN_POLICY,
+            ))
         if not ddinet:
             assert kwargs["input_dim"] == 2
             assert kwargs["method"] is None
@@ -62,7 +74,7 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
     monkeypatch.setattr(merging, "_train_expert", train)
     monkeypatch.setattr(merging, "_log", log)
     root = data["root"] / method
-    policy = "raw_identity" if ddinet else "task0_standard_frozen"
+    policy = "raw_identity" if ddinet or mfp else "task0_standard_frozen"
     for member in (0, 1, 2):
         prep = prepare_fold_preprocessing(
             data["context"], task_file=data["tasks"], feature_columns=["x", "y"],
@@ -71,9 +83,10 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
         prep_path = save_fold_preprocessing(prep, data["root"] / f"prep_{member}")
         command = cli(data, extra=[
             "--method", method, "--variant", variant,
-            "--norm", "none" if ddinet else "layernorm", "--activation", "relu", "--dropout", "0.3",
+            "--norm", "none" if ddinet or mfp else "layernorm", "--activation", "relu", "--dropout", "0.3",
             "--preprocessing-policy", policy,
             "--ddinet-fingerprint-cache", str(cache_root), "--member-id", str(member),
+            "--mfp-fingerprint-cache", str(cache_root),
             "--fold-preprocessing", str(prep_path), "--epochs", "1", "--batch-size", "79",
             "--outdir", str(root / f"member_{member}"), "--stop-after-task", "7",
         ])
@@ -100,7 +113,7 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
         for task in range(8):
             audit = json.loads((member_root / f"merged/task_{task}/merge_audit.json").read_text())
             assert audit["future_experts_used"] is False
-            if ddinet:
+            if ddinet or mfp:
                 assert audit["model"]["singleton_batchnorm_policy"] == DDINET_SINGLETON_BN_POLICY
             else:
                 assert "model" not in audit
@@ -112,6 +125,9 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
         if ddinet:
             assert config["model"]["hidden_dims"] == [1024, 512, 256, 128]
             assert config["ddinet_fingerprint_manifest_sha256"]
+        elif mfp:
+            assert config["model"]["shared_encoder"]["dimensions"] == [2048, 512, 256]
+            assert config["mfp_fingerprint_manifest_sha256"]
         else:
             assert "ddinet_fingerprint_manifest_sha256" not in config
 
@@ -126,6 +142,8 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
     assert summary["sequential_merge"] == (method in {"opcm", "magmax"})
     if ddinet:
         assert summary["model"]["variant"] == "ddinet_multiclass_cil"
+    if mfp:
+        assert summary["model"]["variant"] == "mfp_siamese_member"
     assert 0 <= summary["final_macro_f1"] <= 1
 
     if not ddinet:

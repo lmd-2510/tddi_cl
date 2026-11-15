@@ -36,19 +36,20 @@ def build_ensemble(root: Path, *, method: str, exclude_npz: bool = True) -> Path
     configs = [json.loads((member_root / "run_config.json").read_text(encoding="utf-8"))
                if (member_root / "run_config.json").is_file() else {} for member_root in member_roots]
     ddinet_metadata = {}
-    if any(config.get("model", {}).get("variant") == "ddinet_multiclass_cil" for config in configs):
+    if any(config.get("model", {}).get("variant") in {"ddinet_multiclass_cil", "mfp_siamese_member"}
+           for config in configs):
         common_keys = ("model", "protocol", "task_file_sha256", "preprocessing_policy",
                        "recipe", "ddinet_fingerprint_manifest_sha256", "experiment_seed", "fold_seed",
-                       "implementation_sha256")
+                       "implementation_sha256", "mfp_fingerprint_manifest_sha256")
         training_keys = ("batch_size", "effective_batch_size", "epochs", "patience", "lr", "weight_decay")
         for member, config in enumerate(configs):
             if config.get("member_id") != member or config.get("method") != method:
-                raise ValueError("DDINet merging member/method configuration mismatch.")
+                raise ValueError("Fingerprint backbone merging member/method configuration mismatch.")
             if any(config.get(key) != configs[0].get(key) for key in common_keys):
-                raise ValueError("DDINet merging model/data/recipe configuration mismatch.")
+                raise ValueError("Fingerprint backbone merging model/data/recipe configuration mismatch.")
             if any(config.get("arguments", {}).get(key) != configs[0].get("arguments", {}).get(key)
                    for key in training_keys):
-                raise ValueError("DDINet merging training configuration mismatch.")
+                raise ValueError("Fingerprint backbone merging training configuration mismatch.")
         ddinet_metadata = {"model": configs[0]["model"], "protocol": configs[0]["protocol"]}
     rows: list[dict[str, object]] = []
     ensemble_dir = root / "ensemble"
