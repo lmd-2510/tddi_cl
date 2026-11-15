@@ -1,4 +1,4 @@
-"""Small real-data-flow runs for DDINet and TDDI merging methods."""
+"""Small real-data-flow runs for DDINet, TDDI and MFP merging methods."""
 import json
 from zipfile import ZipFile
 
@@ -24,8 +24,6 @@ from src.training.replay_checkpoint import fold_state_digest
 def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, method, variant):
     ddinet = variant == "ddinet_multiclass_cil"
     mfp = variant == "mfp_siamese_member"
-    if mfp and method not in {"task_arithmetic", "ties"}:
-        pytest.skip("MFP full-run recipes cover Task Arithmetic and TIES.")
     cache_root = data["root"] / "fingerprints"
     records = {"B": "CCO"}
     for split, count in (("train", 534), ("validation", 534), ("test", 178)):
@@ -59,6 +57,14 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
     expert_inputs = []
     events = []
     original_log = merging._log
+    original_load = merging._load_task_arrays
+
+    def load(args, **kwargs):
+        if mfp and method in {"opcm", "magmax"} and kwargs["role"] == "train":
+            task_id = args._merging_task_id
+            if task_id > 0:
+                assert events[-1] == ("merge", task_id - 1)
+        return original_load(args, **kwargs)
 
     def log(message):
         if message.startswith("merge_complete boundary="):
@@ -73,6 +79,7 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
 
     monkeypatch.setattr(merging, "_train_expert", train)
     monkeypatch.setattr(merging, "_log", log)
+    monkeypatch.setattr(merging, "_load_task_arrays", load)
     root = data["root"] / method
     policy = "raw_identity" if ddinet or mfp else "task0_standard_frozen"
     for member in (0, 1, 2):

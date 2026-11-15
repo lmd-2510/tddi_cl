@@ -587,6 +587,10 @@ def run_model_merging_member(args, *, engine) -> None:
             )
             if base_state is None:
                 base_state = expert_state
+            if mfp:
+                train_data.clear()
+                validation_data.clear()
+                _log(f"released expert training/validation arrays task={task_id} before merge")
         _log(
             f"merge_start boundary={boundary} "
             f"experts_used={boundary + 1 if (opcm_mode or magmax_mode) else boundary} "
