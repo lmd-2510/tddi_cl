@@ -365,7 +365,15 @@ def _validate_ensemble_artifact(artifact: OfflineEnsembleArtifact) -> None:
         raise ValueError("Offline ensemble probability rows must be finite and sum to one.")
     if not np.isin(artifact.labels, artifact.raw_class_ids).all():
         raise ValueError("Offline ensemble labels are absent from raw_class_ids.")
-    if not np.array_equal(artifact.predictions, artifact.raw_class_ids[artifact.probabilities.argmax(1)]):
+    if not np.isin(artifact.predictions, artifact.raw_class_ids).all():
+        raise ValueError("Offline ensemble predictions do not match probabilities.")
+    # The float64 mean determines predictions. Its distinct maxima can become
+    # an exact tie when persisted as float32. Preserve that original winner
+    # while requiring its stored probability to equal the exact row maximum.
+    class_order = np.argsort(artifact.raw_class_ids)
+    prediction_columns = class_order[np.searchsorted(artifact.raw_class_ids[class_order], artifact.predictions)]
+    predicted_probabilities = artifact.probabilities[np.arange(rows), prediction_columns]
+    if not np.array_equal(predicted_probabilities, artifact.probabilities.max(axis=1)):
         raise ValueError("Offline ensemble predictions do not match probabilities.")
     expected_count = 1 if context.split == "oof" else 3
     if artifact.prediction_count.dtype != np.int16 or artifact.prediction_count.shape != (rows,):

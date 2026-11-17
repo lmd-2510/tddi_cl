@@ -344,6 +344,36 @@ def test_offline_ensemble_export_load_round_trip(tmp_path: Path) -> None:
         np.testing.assert_array_equal(getattr(loaded, field), getattr(original, field))
 
 
+@pytest.mark.parametrize("reverse_classes", [False, True])
+def test_float32_rounding_tie_preserves_float64_winner(tmp_path, reverse_classes):
+    members = [
+        _member(0, [[0.5, 0.5], [0.8, 0.2]]),
+        _member(1, [[0.5, 0.5], [0.8, 0.2]]),
+        _member(2, [[np.nextafter(np.float32(0.5), np.float32(0)),
+                     np.nextafter(np.float32(0.5), np.float32(1))], [0.8, 0.2]]),
+    ]
+    class_ids = RAW_CLASS_IDS[::-1].copy() if reverse_classes else RAW_CLASS_IDS
+    members = [replace(member, raw_class_ids=class_ids) for member in members]
+    mean64 = np.stack([member.probabilities.astype(np.float64) for member in members]).mean(axis=0)
+    assert mean64[0, 1] > mean64[0, 0]
+    np.testing.assert_array_equal(mean64.astype(np.float32)[0], [0.5, 0.5])
+    artifact = aggregate_member_predictions(members)
+    np.testing.assert_array_equal(artifact.predictions, class_ids[mean64.argmax(axis=1)])
+    path = export_offline_ensemble_artifact(artifact, tmp_path / "rounding_tie.npz")
+    loaded = load_offline_ensemble_artifact(path)
+    np.testing.assert_array_equal(loaded.predictions, artifact.predictions)
+    np.testing.assert_array_equal(loaded.probabilities, artifact.probabilities)
+
+
+@pytest.mark.parametrize("bad_prediction", [30, 999])
+def test_offline_ensemble_rejects_nonmaximal_or_unknown_prediction(tmp_path, bad_prediction):
+    artifact = aggregate_member_predictions(_numerical_members())
+    predictions = artifact.predictions.copy()
+    predictions[1] = bad_prediction
+    with pytest.raises(ValueError, match="predictions do not match probabilities"):
+        export_offline_ensemble_artifact(replace(artifact, predictions=predictions), tmp_path / "invalid.npz")
+
+
 def test_schema_one_artifact_loads_with_derived_schema_two_fields(tmp_path: Path) -> None:
     original = aggregate_member_predictions(
         _numerical_members(),
