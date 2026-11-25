@@ -1,24 +1,114 @@
 # So sánh Macro-F1 theo method và backbone
 
-Metric là **Final Macro-F1 của offline ensemble ba member tại task 7**, trên toàn bộ test của 178 lớp, coverage 100%. Các run dùng protocol Head-to-Tail, experiment seed `0`, fold seed `42`.
+Metric là **Final Macro-F1 của offline ensemble ba member tại task 7**, trên toàn bộ test của 178 lớp, coverage 100%. Các run dùng experiment seed `0`, fold seed `42`.
 
-| Method | TDDI | DDINet | MFP-Siamese |
-| --- | ---: | ---: | ---: |
-| EWC | 0.377209 | 0.223290 | 0.409632 |
-| A-GEM | 0.388085 | 0.256433 | 0.431913 |
-| ER | **0.500563** | **0.521134** | **0.653147** |
-| IDER | 0.376521 | 0.301342 | 0.400303 |
-| UPCL | 0.219061 | 0.284112 | 0.332705 |
-| Task Arithmetic | 0.208722 | 0.202022 | 0.339694 |
-| TIES | 0.231388 | 0.203080 | 0.310899 |
-| OPCM | 0.082172 | 0.003996 | 0.012269 |
-| MagMax | 0.132647 | 0.217054 | 0.298611 |
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2">Method</th>
+      <th colspan="3">Head-to-Tail</th>
+      <th colspan="3">Shuffled seed 0</th>
+    </tr>
+    <tr>
+      <th>TDDI</th>
+      <th>DDINet</th>
+      <th>MFP-Siamese</th>
+      <th>TDDI</th>
+      <th>DDINet</th>
+      <th>MFP-Siamese</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>EWC</td>
+      <td align="right">0.377209</td>
+      <td align="right">0.223290</td>
+      <td align="right">0.409632</td>
+      <td align="right">0.015363</td>
+      <td align="right">0.022178</td>
+      <td align="right">0.041710</td>
+    </tr>
+    <tr>
+      <td>A-GEM</td>
+      <td align="right">0.388085</td>
+      <td align="right">0.256433</td>
+      <td align="right">0.431913</td>
+      <td align="right">0.189032</td>
+      <td align="right">0.057794</td>
+      <td align="right">0.095649</td>
+    </tr>
+    <tr>
+      <td>ER</td>
+      <td align="right"><strong>0.500563</strong></td>
+      <td align="right"><strong>0.521134</strong></td>
+      <td align="right"><strong>0.653147</strong></td>
+      <td align="right"><strong>0.487344</strong></td>
+      <td align="right"><strong>0.609275</strong></td>
+      <td align="right"><strong>0.673832</strong></td>
+    </tr>
+    <tr>
+      <td>IDER</td>
+      <td align="right">0.376521</td>
+      <td align="right">0.301342</td>
+      <td align="right">0.400303</td>
+      <td align="right">0.481552</td>
+      <td align="right">0.530032</td>
+      <td align="right">0.549570</td>
+    </tr>
+    <tr>
+      <td>UPCL</td>
+      <td align="right">0.219061</td>
+      <td align="right">0.284112</td>
+      <td align="right">0.332705</td>
+      <td align="right">0.235938</td>
+      <td align="right">0.273834</td>
+      <td align="right">0.237323</td>
+    </tr>
+    <tr>
+      <td>Task Arithmetic</td>
+      <td align="right">0.208722</td>
+      <td align="right">0.202022</td>
+      <td align="right">0.339694</td>
+      <td align="right">0.018655</td>
+      <td align="right">0.001456</td>
+      <td align="right">0.003260</td>
+    </tr>
+    <tr>
+      <td>TIES</td>
+      <td align="right">0.231388</td>
+      <td align="right">0.203080</td>
+      <td align="right">0.310899</td>
+      <td align="right">0.048721</td>
+      <td align="right">0.001916</td>
+      <td align="right">0.004906</td>
+    </tr>
+    <tr>
+      <td>OPCM</td>
+      <td align="right">0.082172</td>
+      <td align="right">0.003996</td>
+      <td align="right">0.012269</td>
+      <td align="right">0.002054</td>
+      <td align="right">0.001392</td>
+      <td align="right">0.014910</td>
+    </tr>
+    <tr>
+      <td>MagMax</td>
+      <td align="right">0.132647</td>
+      <td align="right">0.217054</td>
+      <td align="right">0.298611</td>
+      <td align="right">0.248607</td>
+      <td align="right">0.001394</td>
+      <td align="right">0.009006</td>
+    </tr>
+  </tbody>
+</table>
 
-- In đậm giá trị cao nhất trong mỗi cột backbone.
+- In đậm giá trị cao nhất trong mỗi cột backbone của từng protocol.
 - UPCL–DDINet dùng hidden cuối 256 chiều. Các run DDINet còn lại dùng hidden cuối 128 chiều.
-- Nguồn số liệu và cấu hình từng run nằm trong [bảng tổng hợp experiments](EXPERIMENT_METRICS_SUMMARY.md).
+- Nguồn số liệu và cấu hình các run Head-to-Tail nằm trong [bảng tổng hợp experiments](EXPERIMENT_METRICS_SUMMARY.md).
+- Nguồn số liệu Shuffled là file `MACRO_F1_COMPARISON.md` xuất từ batch `shuffled_27_seed0` do người dùng cung cấp, gồm đủ 27 kết quả.
 
-## Nguồn bổ sung cho MFP-Siamese
+## Nguồn bổ sung cho MFP-Siamese trong Head-to-Tail
 
 - EWC dùng run `ewc_mfp_head_to_tail_fixed_head_full_seed0_20261114T172240Z`, từ ZIP cùng tên có hậu tố `_metrics_review.zip`.
 - A-GEM dùng run `agem_mfp_head_to_tail_fixed_head_full_seed0_20261112T002627Z`, từ ZIP cùng tên có hậu tố `_metrics_review.zip`.
