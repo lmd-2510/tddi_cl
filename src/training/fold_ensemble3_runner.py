@@ -292,6 +292,14 @@ def _load_locked_config(
         raise ValueError("evaluation.ensemble_namespace must be one directory name.")
 
     overrides = dict(overrides or {})
+    # Older presets name the three Parquets at the repository root. Keep a
+    # complete legacy set, otherwise use the launchers' data/ layout as a set.
+    legacy_splits = {
+        split: value["inputs"][split] for split in ("train", "validation", "test")
+        if not overrides.get(split) and value["inputs"][split] == f"{split}_extracted.parquet"
+    }
+    if not all((root / filename).is_file() for filename in legacy_splits.values()):
+        overrides.update({split: root / "data" / filename for split, filename in legacy_splits.items()})
     for name in INPUT_KEYS:
         source = overrides.get(name) or value["inputs"][name]
         value["inputs"][name] = _resolve(source, root, f"inputs.{name}")

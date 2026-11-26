@@ -1,9 +1,13 @@
 import csv
+import shutil
 import zipfile
+from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from src.eval.ensemble_ue import aggregate_member_predictions, export_offline_ensemble_artifact
 from src.eval.metrics import compute_classification_metrics
@@ -12,7 +16,62 @@ from src.eval.predictions import (
 )
 from src.methods import our
 from src.training import our_head_to_tail as run
+from src.training.fold_run_setup import member_command
 from src.utils.seed import resolve_seed_configuration
+
+
+@pytest.fixture
+def our_project(tmp_path, monkeypatch):
+    for relative in ("configs/ordered_baseline.json", "configs/eval_macro_f1_entropy.json",
+                     "study_assets/task_protocols/head_to_tail_tasks.json"):
+        dest = tmp_path / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(run.ROOT / relative, dest)
+    monkeypatch.setattr(run, "ROOT", tmp_path)
+    monkeypatch.setattr(run, "load_full_config", partial(run.load_full_config, project_root=tmp_path))
+    (tmp_path / "data").mkdir()
+    return tmp_path
+
+
+def test_tddi_check_and_training_use_server_data_directory(our_project, monkeypatch, capsys):
+    root = our_project
+    config = run.er_config("tddi", root / "base_er")
+    expected = {split: root / "data" / f"{split}_extracted.parquet" for split in ("train", "validation", "test")}
+    other_inputs = [Path(path) for key, path in config["inputs"].items() if key not in expected]
+    shard = root / "study_assets/source_shard_cache_ordered_seed0_fold42/manifest.json"
+    preprocessing = [Path(config["preprocessing"]["artifact_template"].format(member_id=m)) for m in range(3)]
+    for path in [*expected.values(), *other_inputs, shard, *preprocessing]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setenv("CIL_SOURCE_SHARD_CACHE_ROOT", "")
+    monkeypatch.setenv("CIL_COMMON_TASK_CACHE_ROOT", "")
+    run.main(["check", "--backbone", "tddi"])
+    assert "[OK] OUR tddi" in capsys.readouterr().out
+    assert not (root / "outputs").exists()
+    for member in (0, 1, 2):
+        command = member_command(config, member)
+        for split, path in expected.items():
+            assert command[command.index(f"--{split}") + 1] == str(path)
+
+
+def test_legacy_parquet_set_and_explicit_overrides(our_project):
+    root = our_project
+    splits = ("train", "validation", "test")
+    for split in splits:
+        (root / "data" / f"{split}_extracted.parquet").touch()
+    (root / "train_extracted.parquet").touch()
+    custom_test = root / "held-out.parquet"
+    config = run.load_full_config(root / "configs/ordered_baseline.json", overrides={"test": custom_test})
+    assert config["inputs"]["test"] == str(custom_test)
+    for split in ("train", "validation"):
+        assert config["inputs"][split] == str(root / "data" / f"{split}_extracted.parquet")
+
+    for split in ("validation", "test"):
+        (root / f"{split}_extracted.parquet").touch()
+    config = run.er_config("tddi", root / "base_er")
+    for split in splits:
+        assert config["inputs"][split] == str(root / f"{split}_extracted.parquet")
 
 
 def test_fit_prior_correction_and_identity_on_float32_tie():
