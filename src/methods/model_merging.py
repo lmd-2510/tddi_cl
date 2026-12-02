@@ -820,8 +820,14 @@ def merge_magmax_task_boundary(
     train_sample_counts_by_task: Mapping[int, int],
     upto_task_id: int,
     recipe: ModelMergingRecipe,
+    task0_is_base: bool = False,
 ) -> BoundaryMergeResult:
-    """Build one causal MagMax boundary from sequential task checkpoints."""
+    """Build one causal MagMax boundary from sequential task checkpoints.
+
+    With ``task0_is_base`` the task-0 checkpoint *is* ``pretrained_state``:
+    the maximum-magnitude selection runs over task vectors ``1..t`` only, and
+    boundary 0 is the base itself.
+    """
 
     if recipe.method != MAGMAX_METHOD:
         raise ValueError("merge_magmax_task_boundary requires a MagMax recipe.")
@@ -847,13 +853,25 @@ def merge_magmax_task_boundary(
         rows_by_task=rows_by_task,
         scope=scope,
     )
-    ordered_states = [task_states_by_task[task_id] for task_id in range(upto_task_id + 1)]
-    merged, selection_audit = magmax_state(
-        pretrained_state,
-        ordered_states,
-        keys=scope.backbone_parameter_keys,
-        scale=recipe.scale,
-    )
+    first_vector_task = 1 if task0_is_base else 0
+    ordered_states = [task_states_by_task[task_id] for task_id in range(first_vector_task, upto_task_id + 1)]
+    if ordered_states:
+        merged, selection_audit = magmax_state(
+            pretrained_state,
+            ordered_states,
+            keys=scope.backbone_parameter_keys,
+            scale=recipe.scale,
+        )
+        if task0_is_base:
+            # magmax_state numbers its inputs from 0; report real task ids.
+            selection_audit["selected_parameter_counts_by_task"] = {
+                str(index + first_vector_task): count
+                for index, count in enumerate(selection_audit["selected_parameter_counts_by_task"].values())
+            }
+    else:
+        merged = _clone_state(pretrained_state)
+        selection_audit = {"method": MAGMAX_METHOD, "scale": float(recipe.scale), "task_count": 0,
+                           "selection": "task0_base_without_task_vectors"}
     stitch_task_head_rows(
         merged,
         base=pretrained_state,
@@ -891,6 +909,8 @@ def merge_magmax_task_boundary(
         },
         "selection": selection_audit,
     }
+    if task0_is_base:
+        audit["pretrained_reference"] = "task0_expert"
     return BoundaryMergeResult(state_dict=merged, audit=audit)
 
 

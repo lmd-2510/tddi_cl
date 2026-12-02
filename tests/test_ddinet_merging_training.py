@@ -68,11 +68,18 @@ def _check_diagnostics(root, *, arms, geometry):
 @pytest.mark.parametrize("data", ["full_test"], indirect=True)
 @pytest.mark.parametrize(("variant", "method"),
                          [(v, m) for v in ("ddinet_multiclass_cil", "tddi_paper_member", "mfp_siamese_member")
-                          for m in ("task_arithmetic", "ties", "opcm", "magmax")] + [("ddinet_multiclass_cil", "our")])
+                          for m in ("task_arithmetic", "ties", "opcm", "magmax")]
+                         + [("ddinet_multiclass_cil", m) for m in ("our", "opcm_task0", "magmax_task0")])
 def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, method, variant):
     paired = method == "our"
     if paired:
         method = "opcm"
+    # "<method>_task0" runs a standalone member with args.merging_base="task0",
+    # the way the diagnostic batch sets it (no CLI flag: train_cil.py is part
+    # of the CL checkpoint contract hash and stays untouched).
+    cli_task0 = method.endswith("_task0")
+    method = method.removesuffix("_task0")
+    task0_base = paired or cli_task0
     ddinet = variant == "ddinet_multiclass_cil"
     mfp = variant == "mfp_siamese_member"
     cache_root = data["root"] / "fingerprints"
@@ -149,6 +156,8 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
             "--outdir", str(root / f"member_{member}"), "--stop-after-task", "7",
         ])
         args = engine.parse_args(command[1:])
+        if cli_task0:
+            args.merging_base = "task0"
         if paired:
             our_comparison.main(["member", *command[1:]])
         else:
@@ -158,7 +167,7 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
             member_root = root / "opcm" / f"member_{member}"
         base = torch.load(member_root / "experts/task_0.pt", weights_only=True)["model_state"]
         calls = expert_inputs[member * 8:(member + 1) * 8]
-        if method == "opcm" and paired:
+        if method == "opcm" and task0_base:
             # Task-0 base: expert 0 starts from the initialization, experts
             # 1..7 all fine-tune from the saved task-0 expert.
             assert calls[0][1] is not None and calls[0][1] != fold_state_digest(base)
@@ -171,6 +180,10 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
             for task, digest in calls[1:]:
                 previous = torch.load(member_root / f"experts/task_{task - 1}.pt", weights_only=True)["model_state"]
                 assert digest == fold_state_digest(previous)
+            merged0 = torch.load(member_root / "merged/task_0/model.pt", weights_only=True)["model_state"]
+            # Task-0 base: boundary 0 is the task-0 expert itself.  Paper
+            # MagMax instead adds half of task 0's vector to the initialization.
+            assert (fold_state_digest(merged0) == fold_state_digest(base)) == task0_base
         else:
             assert calls[0] == (0, None)
             assert all(digest == fold_state_digest(base) for _, digest in calls[1:])
@@ -189,14 +202,19 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
                 assert audit["batchnorm_policy"] == "expert_task0_state"
             else:
                 assert audit["batchnorm_uses_stored_samples"] is False
-            if paired:
+            if task0_base:
                 assert audit["pretrained_reference"] == "task0_expert"
-                if task:
+                if task and method == "opcm":
                     assert set(audit["task_vector_norms_by_task"]) == {str(t) for t in range(1, task + 1)}
+                if task and method == "magmax":
+                    assert set(audit["selection"]["selected_parameter_counts_by_task"]) == {
+                        str(t) for t in range(1, task + 1)}
             else:
                 assert "pretrained_reference" not in audit
         config = json.loads((member_root / "run_config.json").read_text())
-        assert config.get("opcm_base") == ("task0" if paired else None)
+        assert config.get("merging_base") == ("task0" if task0_base else None)
+        if ddinet or mfp:
+            assert config["arguments"].get("merging_base") == ("task0" if cli_task0 else None)
         if ddinet:
             assert config["model"]["hidden_dims"] == [1024, 512, 256, 128]
             assert config["ddinet_fingerprint_manifest_sha256"]
@@ -205,6 +223,14 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
             assert config["mfp_fingerprint_manifest_sha256"]
         else:
             assert "ddinet_fingerprint_manifest_sha256" not in config
+
+    if cli_task0:
+        rejected = engine.parse_args([*command[1:], "--method", "task_arithmetic"])
+        rejected.outdir = root / "rejected"
+        rejected.merging_base = "task0"
+        with pytest.raises(ValueError, match="only applies to OPCM and MagMax"):
+            merging.run_model_merging_member(rejected, engine=engine)
+        assert not rejected.outdir.exists()
 
     if paired:
         import pandas as pd
@@ -231,7 +257,7 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
         import numpy as np
         standalone = root / "standalone_last_member"
         args.outdir = standalone
-        merging.run_model_merging_member(args, engine=engine, opcm_base=our_comparison.OPCM_BASE)
+        merging.run_model_merging_member(args, engine=engine, merging_base=our_comparison.MERGING_BASE)
         for t in range(8):
             paired_member = root / "opcm/member_2"
             def state_digest(folder):
@@ -258,10 +284,15 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
     if mfp:
         assert summary["model"]["variant"] == "mfp_siamese_member"
     assert 0 <= summary["final_macro_f1"] <= 1
+    assert summary.get("merging_base") == ("task0" if cli_task0 else None)
+    if cli_task0:
+        assert summary["expert_generation"] == (
+            "sequential_finetuning_from_task0_checkpoint" if method == "magmax"
+            else "independent_from_task0_checkpoint")
 
     if not ddinet:
         return
-    _check_diagnostics(root, arms={method}, geometry=method in {"task_arithmetic", "ties"})
+    _check_diagnostics(root, arms={method}, geometry=method in {"task_arithmetic", "ties"} or cli_task0)
     config_path = root / "member_2/run_config.json"
     config["model"]["hidden_dims"][-1] = 256
     config_path.write_text(json.dumps(config))

@@ -105,17 +105,20 @@ def detect_layout(root: Path) -> Layout:
         return Layout("paired", arms, expert_roots, packaged, tuple(base_files))
     if (root / "member_0" / "run_config.json").is_file():
         expert_roots = tuple(root / f"member_{m}" for m in MEMBERS)
-        method = json.loads((expert_roots[0] / "run_config.json").read_text(encoding="utf-8"))["method"]
+        first_config = json.loads((expert_roots[0] / "run_config.json").read_text(encoding="utf-8"))
+        method = first_config["method"]
+        task0_base = first_config.get("merging_base") == "task0"
         packaged = {}
         table = root / "ensemble_metrics.csv"
         if table.is_file():
             for row in pd.read_csv(table).itertuples():
                 packaged[(method, int(row.task_id))] = float(row.macro_f1)
-        # Only Task Arithmetic/TIES keep their base on disk (the task-0 expert);
-        # OPCM/MagMax do not save their random initialization.
+        # Task Arithmetic/TIES and every task-0-base run keep their base on disk
+        # (the task-0 expert); paper OPCM/MagMax do not save their random
+        # initialization.
+        has_base = method in {TASK_ARITHMETIC_METHOD, TIES_METHOD} or task0_base
         base_files = tuple(
-            member_root / "experts" / "task_0.pt" if method in {TASK_ARITHMETIC_METHOD, TIES_METHOD} else None
-            for member_root in expert_roots
+            member_root / "experts" / "task_0.pt" if has_base else None for member_root in expert_roots
         )
         return Layout("merging", (Arm(method, expert_roots),), expert_roots, packaged, base_files)
     raise ValueError(f"Unrecognized output layout: {root}")

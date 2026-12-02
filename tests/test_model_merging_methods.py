@@ -277,6 +277,34 @@ def test_opcm_task0_base_has_no_task0_vector_and_scales_over_later_tasks():
     assert torch.equal(second.state_dict["head.weight"][4], task2["head.weight"][4])
 
 
+def test_magmax_task0_base_selects_over_later_task_vectors_only():
+    model = TinyMergeModel()
+    with torch.no_grad():
+        for value in model.parameters():
+            value.zero_()
+    task0 = _expert(_state(model), backbone_delta=[[1.0, 0.0], [0.0, 1.0]], rows={0: 10.0, 1: 11.0})
+    # Sequential checkpoints: task 1 starts from task 0, task 2 from task 1.
+    task1 = _expert(task0, backbone_delta=[[0.0, 2.0], [0.0, -1.0]], rows={2: 12.0, 3: 13.0})
+    task2 = _expert(task1, backbone_delta=[[0.0, -3.0], [0.0, 0.0]], rows={4: 14.0, 5: 15.0})
+    common = dict(pretrained_state=task0, rows_by_task={0: [0, 1], 1: [2, 3], 2: [4, 5]},
+                  recipe=ModelMergingRecipe.paper_magmax(), task0_is_base=True)
+    first = merge_magmax_task_boundary(
+        model, task_states_by_task={0: task0}, train_sample_counts_by_task={0: 20}, upto_task_id=0, **common)
+    assert torch.equal(first.state_dict["backbone.0.weight"], task0["backbone.0.weight"])
+    assert first.audit["pretrained_reference"] == "task0_expert"
+    assert first.audit["selection"]["task_count"] == 0
+    second = merge_magmax_task_boundary(
+        model, task_states_by_task={0: task0, 1: task1, 2: task2},
+        train_sample_counts_by_task={0: 20, 1: 10, 2: 10}, upto_task_id=2, **common)
+    # tau_1 = [[0, 2], [0, -1]], tau_2 = [[0, -1], [0, -1]]: entry-wise largest
+    # magnitude is [[0, 2], [0, -1]] (ties keep the earlier task); scale 0.5.
+    expected = task0["backbone.0.weight"] + MAGMAX_PAPER_SCALE * torch.tensor([[0.0, 2.0], [0.0, -1.0]])
+    torch.testing.assert_close(second.state_dict["backbone.0.weight"], expected)
+    assert set(second.audit["selection"]["selected_parameter_counts_by_task"]) == {"1", "2"}
+    assert torch.equal(second.state_dict["head.weight"][0], task0["head.weight"][0])
+    assert torch.equal(second.state_dict["head.weight"][4], task2["head.weight"][4])
+
+
 def test_batchnorm_moments_use_weighted_total_variance_without_samples():
     model = TinyMergeModel(batchnorm=True)
     base = _state(model)

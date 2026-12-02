@@ -89,6 +89,11 @@ def build_ensemble(root: Path, *, method: str, exclude_npz: bool = True) -> Path
     final = frame.iloc[-1]
     is_opcm = method == "opcm"
     is_magmax = method == "magmax"
+    bases = {config.get("merging_base", "shared_initialization") for config in configs if config}
+    if len(bases) > 1:
+        raise ValueError(f"Members disagree on the merging base: {sorted(bases)}")
+    task0_base = bases == {"task0"}
+    base_metadata = {"merging_base": "task0"} if task0_base else {}
     summary = {
         **ddinet_metadata,
         "method": method,
@@ -101,10 +106,12 @@ def build_ensemble(root: Path, *, method: str, exclude_npz: bool = True) -> Path
         "final_weighted_f1": float(final["weighted_f1"]),
         "mean_task_macro_f1": float(frame["macro_f1"].mean()),
         "expert_generation": (
-            "sequential_finetuning_from_previous_task" if is_magmax
-            else "independent_from_shared_initialization" if is_opcm
+            "sequential_finetuning_from_task0_checkpoint" if is_magmax and task0_base
+            else "sequential_finetuning_from_previous_task" if is_magmax
+            else "independent_from_shared_initialization" if is_opcm and not task0_base
             else "independent_from_task0_checkpoint"
         ),
+        **base_metadata,
         "sequential_merge": is_opcm or is_magmax,
         "execution_schedule": (
             "online_train_current_expert_then_merge" if is_opcm
@@ -126,9 +133,14 @@ def build_ensemble(root: Path, *, method: str, exclude_npz: bool = True) -> Path
         "kind": "ddi_cil_model_merging_full_manifest",
         "method": method,
         "members": [0, 1, 2],
+        **base_metadata,
         "trajectory": (
-            "sequential_finetuning_with_sequential_magmax_merge"
+            "task_0_base_then_sequential_finetuning_with_sequential_magmax_merge"
+            if is_magmax and task0_base
+            else "sequential_finetuning_with_sequential_magmax_merge"
             if is_magmax
+            else "task_0_base_experts_with_sequential_opcm_merge"
+            if is_opcm and task0_base
             else "shared_initialization_experts_with_sequential_opcm_merge"
             if is_opcm
             else "task_0_base_then_independent_task_experts"
@@ -155,7 +167,8 @@ def build_ensemble(root: Path, *, method: str, exclude_npz: bool = True) -> Path
             else "- Three frozen-fold members; OPCM merges experts sequentially from a shared initialization."
             if is_opcm
             else "- Three frozen-fold members; each task expert was reset from task-0 base."
-        ),
+        ) + (" Task-0 base variant: the task-0 expert is the merge base and has no task vector."
+             if task0_base else ""),
         "- Only backbone parameters were merged; fixed-head rows were stitched by task ownership.",
         "- No future expert was used at an earlier boundary.",
         "",
