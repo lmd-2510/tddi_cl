@@ -2,6 +2,7 @@
 import json
 from zipfile import ZipFile
 
+import numpy as np
 import pytest
 import torch
 
@@ -17,6 +18,51 @@ from src.training import model_merging_training as merging
 from src.training import our_comparison
 from src.training.model_merging_ensemble import build_ensemble
 from src.training.replay_checkpoint import fold_state_digest
+
+
+def _check_diagnostics(root, *, arms, geometry):
+    """Run the post-hoc diagnostics on a finished output root and sanity-check them."""
+    import pandas as pd
+    from src.eval import diagnose_run
+
+    archive = diagnose_run.main([str(root), "--device", "cpu"])
+    out = root / "diagnostics"
+    with ZipFile(archive) as zipped:
+        assert set(zipped.namelist()) == {
+            "cil_til_balanced.csv", "old_new_f1.csv", "task_confusion.csv", "merging_ladder.csv",
+            "task_head_norms.csv", "task_vector_geometry.csv", "consistency_check.csv", "SUMMARY.md"}
+    summary = pd.read_csv(out / "cil_til_balanced.csv")
+    assert set(summary.arm) == arms and sorted(summary.task.unique()) == list(range(8))
+    final = summary[summary.task == 7]
+    assert (final.seen_classes == 178).all()
+    assert (summary.til_macro_f1 >= 0).all() and (summary.til_macro_f1 <= 1).all()
+    # A single task cannot be confused with another: TIL equals CIL at task 0.
+    first = summary[summary.task == 0]
+    assert (first.til_macro_f1 == first.cil_macro_f1).all()
+    # Head balancing is available wherever a final checkpoint exists.
+    assert final.balanced_macro_f1.notna().all()
+    consistency = pd.read_csv(out / "consistency_check.csv")
+    assert consistency.ok.astype(bool).all()
+    assert {"recomputed_vs_saved_probability", "cil_vs_packaged_macro_f1"} <= set(consistency.check)
+    ladder = pd.read_csv(out / "merging_ladder.csv")
+    np.testing.assert_allclose(ladder.d_merged_cil, summary.cil_macro_f1)
+    # At task 0 the stitched "experts" are expert 0 alone, so a and c coincide.
+    assert (ladder[ladder.task == 0].a_expert_til == ladder[ladder.task == 0].c_experts_cil).all()
+    head = pd.read_csv(out / "task_head_norms.csv")
+    final_head = head[head.boundary == 7]
+    assert set(final_head.arm) == arms and sorted(final_head.task.unique()) == list(range(8))
+    assert final_head[["mean_head_row_norm", "mean_head_bias", "own_max_logit", "rival_max_logit"]].notna().all().all()
+    assert "## Head at the final task" in (out / "SUMMARY.md").read_text(encoding="utf-8")
+    confusion = pd.read_csv(out / "task_confusion.csv")
+    counts = confusion[confusion.task == 7].groupby("arm")["count"].sum()
+    assert (counts == int(final.test_samples.iloc[0])).all()
+    geometry_rows = pd.read_csv(out / "task_vector_geometry.csv") if geometry else None
+    if geometry:
+        assert {"relative_norm", "cosine"} <= set(geometry_rows.metric)
+    else:
+        assert (out / "task_vector_geometry.csv").read_text().strip() == ""
+    with pytest.raises(FileExistsError):
+        diagnose_run.main([str(root), "--device", "cpu"])
 
 
 @pytest.mark.parametrize("data", ["full_test"], indirect=True)
@@ -180,6 +226,7 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
             for arm in ("our", "average"):
                 final = torch.load(root / f"{arm}/member_{member}/merged/task_7/model.pt", weights_only=True)
                 assert len(final["active_rows"]) == 178 and final["method"] == arm
+        _check_diagnostics(root, arms={"opcm", "average", "our"}, geometry=True)
         # Running the extra arms must not change the experts or OPCM baseline.
         import numpy as np
         standalone = root / "standalone_last_member"
@@ -214,6 +261,7 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
 
     if not ddinet:
         return
+    _check_diagnostics(root, arms={method}, geometry=method in {"task_arithmetic", "ties"})
     config_path = root / "member_2/run_config.json"
     config["model"]["hidden_dims"][-1] = 256
     config_path.write_text(json.dumps(config))
