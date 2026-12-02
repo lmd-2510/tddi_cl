@@ -177,6 +177,34 @@ def old_new_f1(
     }
 
 
+def diagnose_predictions(
+    labels: np.ndarray,
+    cil: np.ndarray,
+    til: np.ndarray,
+    class_ids: np.ndarray,
+    task_of_class: Mapping[int, int],
+    *,
+    new_task: int,
+) -> dict[str, object]:
+    """Diagnostics from already-chosen CIL and TIL predictions.
+
+    Used when member outputs are combined by concatenation (out-of-fold
+    validation), where each member can be reduced to predictions first.
+    """
+
+    labels = np.asarray(labels, dtype=np.int64)
+    class_ids = np.asarray(class_ids, dtype=np.int64)
+    tasks = sorted({int(task_of_class[int(raw)]) for raw in class_ids})
+    new_classes = [int(raw) for raw in class_ids if int(task_of_class[int(raw)]) == new_task]
+    return {
+        "cil_macro_f1": macro_f1(labels, cil, class_ids),
+        "til_macro_f1": macro_f1(labels, til, class_ids),
+        "old_new": old_new_f1(labels, cil, class_ids, new_classes),
+        "task_confusion": task_confusion(labels, cil, task_of_class, tasks),
+        "predicted_task_share": predicted_task_share(cil, task_of_class, tasks),
+    }
+
+
 def diagnose_boundary(
     member_outputs: Sequence[np.ndarray],
     labels: np.ndarray,
@@ -203,15 +231,10 @@ def diagnose_boundary(
         if kind != "logits":
             raise ValueError("Head balancing needs logits, not probabilities.")
         balanced_f1, factors = balanced_cil_macro_f1(members, member_row_norms, labels, class_ids, task_of_class)
-    new_classes = [int(raw) for raw in class_ids if int(task_of_class[int(raw)]) == new_task]
     return {
-        "cil_macro_f1": macro_f1(labels, cil, class_ids),
-        "til_macro_f1": macro_f1(labels, til, class_ids),
+        **diagnose_predictions(labels, cil, til, class_ids, task_of_class, new_task=new_task),
         "balanced_macro_f1": balanced_f1,
         "balance_factors_by_member": factors,
-        "old_new": old_new_f1(labels, cil, class_ids, new_classes),
-        "task_confusion": task_confusion(labels, cil, task_of_class, tasks),
-        "predicted_task_share": predicted_task_share(cil, task_of_class, tasks),
         "cil_predictions": cil,
     }
 
@@ -221,6 +244,7 @@ __all__ = [
     "balanced_cil_macro_f1",
     "cil_predictions",
     "diagnose_boundary",
+    "diagnose_predictions",
     "ensemble_probabilities",
     "macro_f1",
     "old_new_f1",

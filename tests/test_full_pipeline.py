@@ -73,3 +73,27 @@ def test_eight_task_ensemble_threshold_and_auto_protocol_report(data, tiny, monk
     paths = build_final_report(full_root=root)
     label = "ORDERED" if protocol == "head_to_tail" else "SHUFFLED"
     assert f"CB-Replay {label} Final Report" in paths["report"].read_text(encoding="utf-8")
+    if protocol == "head_to_tail":
+        _check_cl_diagnostics(root)
+
+
+def _check_cl_diagnostics(root):
+    """Post-hoc diagnostics read the exported member logits of a finished CL run."""
+    import pandas as pd
+    from src.eval import diagnose_run
+
+    diagnose_run.main([str(root), "--device", "cpu"])
+    out = root / "diagnostics"
+    summary = pd.read_csv(out / "cil_til_balanced.csv")
+    assert set(summary.split) == {"validation", "test"} and sorted(summary.task.unique()) == list(range(8))
+    assert summary.balanced_macro_f1.notna().all()
+    first = summary[summary.task == 0]
+    assert (first.til_macro_f1 == first.cil_macro_f1).all()
+    consistency = pd.read_csv(out / "consistency_check.csv")
+    assert consistency.ok.astype(bool).all()
+    # The test CIL equals the offline-evaluation full-set Macro-F1 of every task.
+    assert (consistency.check == "cil_vs_packaged_macro_f1").sum() == 8
+    head = pd.read_csv(out / "task_head_norms.csv")
+    assert set(head.split) == {"validation", "test"} and set(head.member) == {0, 1, 2}
+    assert pd.read_csv(out / "task_confusion.csv").groupby(["split", "task"])["count"].sum().gt(0).all()
+    assert (out / "merging_ladder.csv").read_text().strip() == ""

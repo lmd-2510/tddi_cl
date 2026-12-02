@@ -1,4 +1,4 @@
-"""Post-hoc CIL diagnostics for a finished model-merging output directory.
+"""Post-hoc CIL diagnostics for a finished output directory.
 
 Usage (on the training machine, from the repository root)::
 
@@ -6,22 +6,28 @@ Usage (on the training machine, from the repository root)::
 
 Supported layouts:
 
-* the paired OUR comparison root (``opcm/``, ``average/``, ``our/``, ``audit/``);
-* a plain DDINet/MFP merging root (``member_0..2/`` with ``run_config.json``).
+* ``cl``: a frozen-fold CL run (``member_0..2/`` with ``member_predictions/``);
+  everything is read from the exported member logits and ``best_model.pt``.
+* ``merging``: a DDINet/MFP model-merging run (``member_0..2/`` with
+  ``experts/`` and ``merged/``); test probabilities are read, logits are
+  recomputed from the saved checkpoints.
+* ``paired``: the OUR comparison root (``opcm/``, ``average/``, ``our/``).
 
-The command only reads the output root.  It rebuilds each member's test
-inputs from the arguments saved in ``run_config.json`` and writes CSV files,
-``SUMMARY.md`` and a small ZIP into ``<output_root>/diagnostics`` (or
-``--out``).  CIL/TIL and task confusion use the saved test probabilities, so
-CIL equals the packaged score.  Head balancing and the expert ladder recompute
-logits from the saved checkpoints; the recomputed probabilities are checked
-against the saved ones.
+Two splits, combined the same way as the main pipeline:
+
+* ``test``: the three members share the test set; probabilities are averaged.
+* ``validation``: each member scores its own held-out fold; the three folds
+  are concatenated (out-of-fold).  Use this split to choose a head fix.
+
+The command only reads the output root and writes CSV files, ``SUMMARY.md``
+and a small ZIP into ``<output_root>/diagnostics`` (or ``--out``).
 """
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from collections import defaultdict
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import sys
@@ -46,6 +52,7 @@ from src.eval.merging_diagnostics import (
     task_logit_statistics,
     task_vector_geometry,
 )
+from src.eval.predictions import load_member_prediction_artifact
 from src.methods.model_merging import TASK_ARITHMETIC_METHOD, TIES_METHOD, inspect_neural_merge_scope
 from src.models.ddinet_member import DDINET_PAIR_INPUT_DIM
 from src.models.mfp_siamese_member import MFP_SIAMESE_PAIR_DIM
@@ -55,6 +62,8 @@ from src.training.fold_training import validate_fold_task_spec
 
 
 MEMBERS = (0, 1, 2)
+TASKS = tuple(range(8))
+SPLITS = ("validation", "test")
 PATH_ARGUMENTS = (
     "train", "validation", "test", "feature_cols", "task_file", "outdir", "fold_assignments",
     "fold_manifest", "fold_preprocessing", "resume_fold_checkpoint", "task_cache_root",
@@ -62,6 +71,28 @@ PATH_ARGUMENTS = (
 )
 PROBABILITY_TOLERANCE = 1e-4
 PAIRED_BASE_FILES = ("task0_base_reference.pt", "shared_initialization.pt")
+
+
+def _log(message: str) -> None:
+    print(f"[DIAGNOSE] {message}", flush=True)
+
+
+def _load_state(path: Path) -> dict[str, torch.Tensor]:
+    return torch.load(path, map_location="cpu", weights_only=True)["model_state"]
+
+
+def _softmax(logits: np.ndarray) -> np.ndarray:
+    logits = np.asarray(logits, dtype=np.float64)
+    shifted = logits - logits.max(axis=1, keepdims=True)
+    exponent = np.exp(shifted)
+    return exponent / exponent.sum(axis=1, keepdims=True)
+
+
+def _read_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# --------------------------------------------------------------------------- layout
 
 
 @dataclass(frozen=True)
@@ -74,60 +105,124 @@ class Arm:
 class Layout:
     kind: str
     arms: tuple[Arm, ...]
-    expert_roots: tuple[Path, ...]
+    member_roots: tuple[Path, ...]
     packaged: dict[tuple[str, int], float]
     base_files: tuple[Path | None, ...]
 
 
-def _log(message: str) -> None:
-    print(f"[DIAGNOSE] {message}", flush=True)
-
-
-def _load_state(path: Path) -> dict[str, torch.Tensor]:
-    return torch.load(path, map_location="cpu", weights_only=True)["model_state"]
-
-
 def detect_layout(root: Path) -> Layout:
     if (root / "opcm" / "member_0" / "run_config.json").is_file() and (root / "audit").is_dir():
-        expert_roots = tuple(root / "opcm" / f"member_{m}" for m in MEMBERS)
+        member_roots = tuple(root / "opcm" / f"member_{m}" for m in MEMBERS)
         arms = tuple(Arm(name, tuple(root / name / f"member_{m}" for m in MEMBERS))
                      for name in ("opcm", "average", "our"))
         packaged = {}
-        table = root / "macro_f1_comparison.csv"
-        if table.is_file():
-            for row in pd.read_csv(table).itertuples():
+        if (root / "macro_f1_comparison.csv").is_file():
+            for row in pd.read_csv(root / "macro_f1_comparison.csv").itertuples():
                 packaged[(str(row.method), int(row.task))] = float(row.macro_f1)
         base_files = []
-        for member_root in expert_roots:
+        for member_root in member_roots:
             found = [member_root / "experts" / name for name in PAIRED_BASE_FILES
                      if (member_root / "experts" / name).is_file()]
             base_files.append(found[0] if found else None)
-        return Layout("paired", arms, expert_roots, packaged, tuple(base_files))
-    if (root / "member_0" / "run_config.json").is_file():
-        expert_roots = tuple(root / f"member_{m}" for m in MEMBERS)
-        first_config = json.loads((expert_roots[0] / "run_config.json").read_text(encoding="utf-8"))
-        method = first_config["method"]
-        task0_base = first_config.get("merging_base") == "task0"
+        return Layout("paired", arms, member_roots, packaged, tuple(base_files))
+    config_path = root / "member_0" / "run_config.json"
+    if not config_path.is_file():
+        raise ValueError(f"Unrecognized output layout: {root}")
+    member_roots = tuple(root / f"member_{m}" for m in MEMBERS)
+    first = _read_json(config_path)
+    if "resolved" in first and (root / "member_0" / "member_predictions").is_dir():
+        method = first["resolved"]["method"]
         packaged = {}
-        table = root / "ensemble_metrics.csv"
-        if table.is_file():
-            for row in pd.read_csv(table).itertuples():
-                packaged[(method, int(row.task_id))] = float(row.macro_f1)
-        # Task Arithmetic/TIES and every task-0-base run keep their base on disk
-        # (the task-0 expert); paper OPCM/MagMax do not save their random
-        # initialization.
-        has_base = method in {TASK_ARITHMETIC_METHOD, TIES_METHOD} or task0_base
-        base_files = tuple(
-            member_root / "experts" / "task_0.pt" if has_base else None for member_root in expert_roots
-        )
-        return Layout("merging", (Arm(method, expert_roots),), expert_roots, packaged, base_files)
-    raise ValueError(f"Unrecognized output layout: {root}")
+        for task in TASKS:
+            report = root / "offline_evaluation" / f"task_{task}" / "test_threshold_report.json"
+            if report.is_file():
+                packaged[(method, task)] = float(_read_json(report)["full_set"]["macro_f1"])
+        return Layout("cl", (Arm(method, member_roots),), member_roots, packaged, (None,) * len(MEMBERS))
+    method = first["method"]
+    packaged = {}
+    if (root / "ensemble_metrics.csv").is_file():
+        for row in pd.read_csv(root / "ensemble_metrics.csv").itertuples():
+            packaged[(method, int(row.task_id))] = float(row.macro_f1)
+    # Task Arithmetic/TIES and task-0-base runs keep their base on disk (the
+    # task-0 expert); paper OPCM/MagMax do not save their random initialization.
+    has_base = method in {TASK_ARITHMETIC_METHOD, TIES_METHOD} or first.get("merging_base") == "task0"
+    base_files = tuple(member_root / "experts" / "task_0.pt" if has_base else None for member_root in member_roots)
+    return Layout("merging", (Arm(method, member_roots),), member_roots, packaged, base_files)
+
+
+# --------------------------------------------------------------------------- results
+
+
+@dataclass
+class Results:
+    summary: list = field(default_factory=list)
+    old_new: list = field(default_factory=list)
+    confusion: list = field(default_factory=list)
+    ladder: list = field(default_factory=list)
+    head: list = field(default_factory=list)
+    geometry: list = field(default_factory=list)
+    consistency: list = field(default_factory=list)
+
+    def boundary(self, split, arm, task, labels, class_ids, task_of_class, cil, til, balanced_cil=None):
+        result = diagnostics.diagnose_predictions(labels, cil, til, class_ids, task_of_class, new_task=task)
+        balanced = None if balanced_cil is None else diagnostics.macro_f1(labels, balanced_cil, class_ids)
+        cil_f1, til_f1 = result["cil_macro_f1"], result["til_macro_f1"]
+        self.summary.append({
+            "split": split, "arm": arm, "task": task, "seen_classes": len(class_ids), "samples": len(labels),
+            "cil_macro_f1": cil_f1, "til_macro_f1": til_f1, "balanced_macro_f1": balanced,
+            "til_minus_cil": til_f1 - cil_f1, "balanced_minus_cil": None if balanced is None else balanced - cil_f1,
+        })
+        self.old_new.append({"split": split, "arm": arm, "task": task, **result["old_new"]})
+        for row in result["task_confusion"]:
+            self.confusion.append({"split": split, "arm": arm, "task": task, **row})
+        return cil_f1, til_f1
+
+    def head_rows(self, split, arm, member, task, logits, labels, class_ids, task_of_class, norms, biases):
+        factors = diagnostics.task_balance_factors(norms, class_ids, task_of_class)
+        stats = task_logit_statistics(logits, labels, class_ids, task_of_class)
+        column_task = np.asarray([task_of_class[int(c)] for c in class_ids])
+        for block in range(task + 1):
+            mask = column_task == block
+            self.head.append({"split": split, "arm": arm, "member": member, "boundary": task, "task": block,
+                              "mean_head_row_norm": float(norms[mask].mean()),
+                              "mean_head_bias": float(biases[mask].mean()),
+                              "balance_factor": factors[block], **stats[block]})
+
+    def check(self, check, arm, member, task, split, difference, tolerance):
+        self.consistency.append({"check": check, "split": split, "arm": arm, "member": member, "task": task,
+                                 "max_abs_difference": difference, "ok": difference <= tolerance})
+
+
+def _predict(probabilities, labels, class_ids, task_of_class):
+    return (diagnostics.cil_predictions(probabilities, class_ids),
+            diagnostics.til_predictions(probabilities, labels, class_ids, task_of_class))
+
+
+def _balanced_probabilities(logits, norms, class_ids, task_of_class):
+    return _softmax(diagnostics.balance_logits(logits, norms, class_ids, task_of_class))
+
+
+class OutOfFold:
+    """Concatenate per-member predictions of one (arm, task) on disjoint folds."""
+
+    def __init__(self):
+        self.parts = defaultdict(list)
+
+    def add(self, key, **arrays):
+        self.parts[key].append(arrays)
+
+    def combined(self, key):
+        parts = self.parts[key]
+        return {name: np.concatenate([part[name] for part in parts]) for name in parts[0]}
+
+
+# --------------------------------------------------------------------------- merging runs
 
 
 def _arguments(config: dict) -> argparse.Namespace:
     arguments = config.get("arguments")
     if arguments is None:
-        raise ValueError("run_config.json has no saved arguments; post-hoc diagnostics need a DDINet or MFP run.")
+        raise ValueError("run_config.json has no saved arguments; merging diagnostics need a DDINet or MFP run.")
     namespace = argparse.Namespace(**arguments)
     for key in PATH_ARGUMENTS:
         value = getattr(namespace, key, None)
@@ -137,14 +232,15 @@ def _arguments(config: dict) -> argparse.Namespace:
 
 
 @dataclass
-class MemberData:
+class MemberEnv:
+    args: argparse.Namespace
+    context: object
+    prep: object
+    columns: list
     global_map: dict[int, int]
     inverse: dict[int, int]
     rows_by_task: dict[int, list[int]]
     task_of_class: dict[int, int]
-    values: np.ndarray
-    labels: np.ndarray
-    sample_ids: np.ndarray
     model: torch.nn.Module
     head_weight_key: str
     head_bias_key: str | None
@@ -152,14 +248,14 @@ class MemberData:
     batch_size: int
 
 
-def load_member(config: dict, device: str) -> MemberData:
-    """Rebuild one member's test inputs exactly as run_model_merging_member did."""
+def prepare_member(config: dict, device: str) -> MemberEnv:
+    """Rebuild one merging member's data context and model exactly as training did."""
 
     args = _arguments(config)
     ddinet = args.variant == "ddinet_multiclass_cil"
     mfp = args.variant == "mfp_siamese_member"
     if not (ddinet or mfp):
-        raise ValueError(f"Post-hoc diagnostics support DDINet and MFP-Siamese, got {args.variant}.")
+        raise ValueError(f"Merging diagnostics support DDINet and MFP-Siamese, got {args.variant}.")
     if mfp:
         args._merging_fingerprint_cache = load_morgan_fingerprint_cache(
             args.mfp_fingerprint_cache, expected_config=MorganFingerprintConfig(n_bits=2048, consumer="mfp_siamese"))
@@ -180,10 +276,6 @@ def load_member(config: dict, device: str) -> MemberData:
         member_id=args.member_id, validation_fold=args.member_id, policy=args.preprocessing_policy,
         experiment_seed=args.seed, expected_sha256=config["preprocessing_sha256"],
     )
-    args._merging_task_id = 0
-    values, labels, metadata = training._load_task_arrays(
-        args, context=context, prep=prep, columns=columns, task_classes=list(global_map), role="test",
-    )
     model = engine.expand_model_for_seen_classes(
         None, None, global_map, variant=args.variant,
         input_dim=MFP_SIAMESE_PAIR_DIM if mfp else DDINET_PAIR_INPUT_DIM,
@@ -191,167 +283,297 @@ def load_member(config: dict, device: str) -> MemberData:
         method=args.method if ddinet else None, active_class_indices=list(range(len(global_map))),
     ).to(device)
     scope = inspect_neural_merge_scope(model)
-    rows_by_task = {int(task["task_id"]): sorted(global_map[c] for c in task["classes"]) for task in tasks}
-    task_of_class = {int(raw): int(task["task_id"]) for task in tasks for raw in task["classes"]}
-    return MemberData(
-        global_map=global_map, inverse=invert_class_map(global_map), rows_by_task=rows_by_task,
-        task_of_class=task_of_class, values=values, labels=np.asarray(labels, dtype=np.int64),
-        sample_ids=np.asarray(metadata["sample_id"]), model=model,
-        head_weight_key=scope.head_weight_key, head_bias_key=scope.head_bias_key,
-        backbone_keys=scope.backbone_parameter_keys,
-        batch_size=int(args.evaluation_batch_size),
+    return MemberEnv(
+        args=args, context=context, prep=prep, columns=columns, global_map=global_map,
+        inverse=invert_class_map(global_map),
+        rows_by_task={int(t["task_id"]): sorted(global_map[c] for c in t["classes"]) for t in tasks},
+        task_of_class={int(raw): int(t["task_id"]) for t in tasks for raw in t["classes"]},
+        model=model, head_weight_key=scope.head_weight_key, head_bias_key=scope.head_bias_key,
+        backbone_keys=scope.backbone_parameter_keys, batch_size=int(args.evaluation_batch_size),
     )
 
 
-def forward_logits(data: MemberData, state: dict[str, torch.Tensor], device: str) -> np.ndarray:
-    """Raw fixed-head logits [N, all classes] for every test sample."""
+def load_arrays(env: MemberEnv, role: str):
+    env.args._merging_task_id = 0
+    values, labels, metadata = training._load_task_arrays(
+        env.args, context=env.context, prep=env.prep, columns=env.columns,
+        task_classes=list(env.global_map), role=role,
+    )
+    return values, np.asarray(labels, dtype=np.int64), np.asarray(metadata["sample_id"])
 
-    data.model.load_state_dict(state, strict=True)
-    data.model.eval()
-    loader = DataLoader(engine.build_tensor_dataset(data.values, np.zeros(len(data.labels), dtype=np.int64)),
-                        batch_size=data.batch_size, shuffle=False, drop_last=False)
+
+def forward_logits(env: MemberEnv, state: dict[str, torch.Tensor], values: np.ndarray, device: str) -> np.ndarray:
+    """Raw fixed-head logits [N, all classes]."""
+
+    env.model.load_state_dict(state, strict=True)
+    env.model.eval()
+    loader = DataLoader(engine.build_tensor_dataset(values, np.zeros(len(values), dtype=np.int64)),
+                        batch_size=env.batch_size, shuffle=False, drop_last=False)
     outputs = []
     with torch.no_grad():
         for features, _ in loader:
-            outputs.append(data.model(features.to(device)).double().cpu().numpy())
+            outputs.append(env.model(features.to(device)).float().cpu().numpy())
     return np.concatenate(outputs)
 
 
-def _softmax(logits: np.ndarray) -> np.ndarray:
-    shifted = logits - logits.max(axis=1, keepdims=True)
-    exponent = np.exp(shifted)
-    return exponent / exponent.sum(axis=1, keepdims=True)
+def _seen(env: MemberEnv, task: int):
+    rows = sorted(r for t in range(task + 1) for r in env.rows_by_task[t])
+    return rows, np.asarray([env.inverse[r] for r in rows], dtype=np.int64)
 
 
-def _add(store: dict, key, value: np.ndarray) -> None:
-    store[key] = value if key not in store else store[key] + value
+def _expert_logits(env, experts, values, device):
+    """Each expert's logits on its own task block, for every sample."""
+
+    return {t: forward_logits(env, experts[t], values, device)[:, env.rows_by_task[t]] for t in TASKS}
+
+
+def _expert_classes(env):
+    return {t: np.asarray([env.inverse[r] for r in env.rows_by_task[t]], dtype=np.int64) for t in TASKS}
+
+
+def run_merging(layout: Layout, device: str, results: Results) -> None:
+    configs = [_read_json(root / "run_config.json") for root in layout.member_roots]
+    for member, config in enumerate(configs):
+        if int(config["member_id"]) != member:
+            raise ValueError(f"run_config.json of member {member} has member_id={config['member_id']}.")
+    envs = [prepare_member(config, device) for config in configs]
+    reference = envs[0]
+    task_of_class = reference.task_of_class
+    experts = [{t: _load_state(root / "experts" / f"task_{t}.pt") for t in TASKS} for root in layout.member_roots]
+    for member, base_file in enumerate(layout.base_files):
+        if base_file is not None:
+            for row in task_vector_geometry(_load_state(base_file), experts[member], envs[member].backbone_keys):
+                results.geometry.append({"member": member, "base": base_file.name, **row})
+
+    # ---- test: members share the inputs (raw-identity fingerprints); average probabilities.
+    if any(env.args.preprocessing_policy != "raw_identity" for env in envs):
+        raise ValueError("Merging diagnostics expect raw-identity inputs shared by all members.")
+    _log("test: loading shared inputs")
+    test_values, test_labels, test_ids = load_arrays(reference, "test")
+    expert_test = [_expert_logits(envs[m], experts[m], test_values, device) for m in MEMBERS]
+    expert_classes = _expert_classes(reference)
+    for task in TASKS:
+        rows, class_ids = _seen(reference, task)
+        keep = np.isin(test_labels, class_ids)
+        labels = test_labels[keep]
+        stitched = sum(_softmax(stitch_expert_logits({t: expert_test[m][t][keep] for t in range(task + 1)},
+                                                     expert_classes, class_ids)) for m in MEMBERS) / len(MEMBERS)
+        expert_cil, expert_til = _predict(stitched, labels, class_ids, task_of_class)
+        expert_scores = (diagnostics.macro_f1(labels, expert_til, class_ids),
+                         diagnostics.macro_f1(labels, expert_cil, class_ids))
+        for arm in layout.arms:
+            probabilities, balanced = [], []
+            for member in MEMBERS:
+                task_dir = arm.member_roots[member] / "merged" / f"task_{task}"
+                saved = None
+                if (task_dir / "test_predictions.npz").is_file():
+                    with np.load(task_dir / "test_predictions.npz", allow_pickle=False) as npz:
+                        if not (np.array_equal(npz["sample_id"], test_ids[keep])
+                                and np.array_equal(npz["labels"], labels)
+                                and np.array_equal(npz["class_ids"], class_ids)):
+                            raise ValueError(f"Saved predictions are not aligned: {task_dir}")
+                        saved = np.asarray(npz["probabilities"], dtype=np.float64)
+                if (task_dir / "model.pt").is_file():
+                    state = _load_state(task_dir / "model.pt")
+                    logits = forward_logits(envs[member], state, test_values[keep], device)[:, rows]
+                    recomputed = _softmax(logits)
+                    if saved is not None:
+                        results.check("recomputed_vs_saved_probability", arm.name, member, task, "test",
+                                      float(np.abs(recomputed - saved).max()), PROBABILITY_TOLERANCE)
+                    norms = head_row_norms(state, envs[member].head_weight_key, rows)
+                    biases = head_row_biases(state, envs[member].head_bias_key, rows)
+                    results.head_rows("test", arm.name, member, task, logits, labels, class_ids, task_of_class,
+                                      norms, biases)
+                    balanced.append(_balanced_probabilities(logits, norms, class_ids, task_of_class))
+                    saved = recomputed if saved is None else saved
+                if saved is not None:
+                    probabilities.append(saved)
+            if len(probabilities) != len(MEMBERS):
+                continue
+            cil, til = _predict(np.mean(probabilities, axis=0), labels, class_ids, task_of_class)
+            balanced_cil = None
+            if len(balanced) == len(MEMBERS):
+                balanced_cil = diagnostics.cil_predictions(np.mean(balanced, axis=0), class_ids)
+            cil_f1, til_f1 = results.boundary("test", arm.name, task, labels, class_ids, task_of_class,
+                                              cil, til, balanced_cil)
+            results.ladder.append(_ladder_row("test", arm.name, task, expert_scores, til_f1, cil_f1))
+            packaged = layout.packaged.get((arm.name, task))
+            if packaged is not None:
+                results.check("cil_vs_packaged_macro_f1", arm.name, None, task, "test", abs(cil_f1 - packaged), 1e-9)
+        _log(f"test: task {task} done")
+    del test_values, expert_test
+
+    # ---- validation: each member scores its own fold; concatenate (out-of-fold).
+    folds = OutOfFold()
+    seen_ids: set = set()
+    for member in MEMBERS:
+        env = envs[member]
+        _log(f"validation: member {member}")
+        values, fold_labels, fold_ids = load_arrays(env, "validation")
+        if seen_ids & set(fold_ids.tolist()):
+            raise ValueError("Validation folds overlap between members.")
+        seen_ids.update(fold_ids.tolist())
+        expert_val = _expert_logits(env, experts[member], values, device)
+        for task in TASKS:
+            rows, class_ids = _seen(env, task)
+            keep = np.isin(fold_labels, class_ids)
+            labels = fold_labels[keep]
+            stitched = _softmax(stitch_expert_logits({t: expert_val[t][keep] for t in range(task + 1)},
+                                                     expert_classes, class_ids))
+            expert_cil, expert_til = _predict(stitched, labels, class_ids, task_of_class)
+            folds.add(("__experts__", task), labels=labels, cil=expert_cil, til=expert_til)
+            for arm in layout.arms:
+                task_dir = arm.member_roots[member] / "merged" / f"task_{task}"
+                if not (task_dir / "model.pt").is_file():
+                    continue
+                state = _load_state(task_dir / "model.pt")
+                logits = forward_logits(env, state, values[keep], device)[:, rows]
+                cil, til = _predict(_softmax(logits), labels, class_ids, task_of_class)
+                norms = head_row_norms(state, env.head_weight_key, rows)
+                biases = head_row_biases(state, env.head_bias_key, rows)
+                results.head_rows("validation", arm.name, member, task, logits, labels, class_ids, task_of_class,
+                                  norms, biases)
+                balanced_cil = diagnostics.cil_predictions(
+                    _balanced_probabilities(logits, norms, class_ids, task_of_class), class_ids)
+                folds.add((arm.name, task), labels=labels, cil=cil, til=til, balanced=balanced_cil)
+        del values, expert_val
+    for task in TASKS:
+        _, class_ids = _seen(reference, task)
+        experts_oof = folds.combined(("__experts__", task))
+        expert_scores = (diagnostics.macro_f1(experts_oof["labels"], experts_oof["til"], class_ids),
+                         diagnostics.macro_f1(experts_oof["labels"], experts_oof["cil"], class_ids))
+        for arm in layout.arms:
+            if len(folds.parts[(arm.name, task)]) != len(MEMBERS):
+                continue
+            oof = folds.combined((arm.name, task))
+            cil_f1, til_f1 = results.boundary("validation", arm.name, task, oof["labels"], class_ids, task_of_class,
+                                              oof["cil"], oof["til"], oof["balanced"])
+            results.ladder.append(_ladder_row("validation", arm.name, task, expert_scores, til_f1, cil_f1))
+
+
+def _ladder_row(split, arm, task, expert_scores, merged_til, merged_cil):
+    expert_til, expert_cil = expert_scores
+    return {"split": split, "arm": arm, "task": task,
+            "a_expert_til": expert_til, "b_merged_til": merged_til,
+            "c_experts_cil": expert_cil, "d_merged_cil": merged_cil,
+            "a_minus_b_weight_merge_loss": expert_til - merged_til,
+            "a_minus_c_head_competition_loss": expert_til - expert_cil}
+
+
+# --------------------------------------------------------------------------- CL runs
+
+
+def _cl_head_keys(state: dict[str, torch.Tensor], class_count: int) -> tuple[str, str | None]:
+    """The fixed head is the only 2-D weight with one row per global class."""
+
+    candidates = [key for key, value in state.items()
+                  if key.endswith("weight") and value.ndim == 2 and value.shape[0] == class_count]
+    if len(candidates) != 1:
+        raise ValueError(f"Cannot identify the fixed head among {candidates}.")
+    weight = candidates[0]
+    bias = weight[: -len("weight")] + "bias"
+    return weight, bias if bias in state else None
+
+
+def _cl_best_model(member_root: Path, task: int) -> Path:
+    """The task's best_model.pt.
+
+    fold_training writes a task into attempts/ only when task_<t>/ already
+    exists from an interrupted run, so an attempt is the later, completed one.
+    """
+
+    attempts = sorted((member_root / "attempts").glob(f"task_{task}_*/best_model.pt"))
+    if len(attempts) > 1:
+        raise FileNotFoundError(f"Ambiguous best_model.pt for task {task} under {member_root}: {attempts}.")
+    if attempts:
+        return attempts[0]
+    path = member_root / f"task_{task}" / "best_model.pt"
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing {path}.")
+    return path
+
+
+def run_cl(layout: Layout, results: Results) -> None:
+    arm = layout.arms[0].name
+    configs = [_read_json(root / "run_config.json") for root in layout.member_roots]
+    resolved = configs[0]["resolved"]
+    for member, config in enumerate(configs):
+        if config["resolved"]["validation_fold"] != member or config["resolved"]["method"] != arm:
+            raise ValueError(f"Unexpected CL member configuration: member {member}.")
+        if config["resolved"]["task_file_sha256"] != resolved["task_file_sha256"]:
+            raise ValueError("CL members disagree on the task file.")
+    task_of_class = {int(raw): int(task["task_id"]) for task in resolved["task_spec"]["tasks"]
+                     for raw in task["classes"]}
+    head_row = {int(raw): index for index, raw in enumerate(resolved["global_raw_class_order"])}
+    for split in SPLITS:
+        for task in TASKS:
+            members = []
+            for member, root in enumerate(layout.member_roots):
+                artifact = load_member_prediction_artifact(root / "member_predictions" / f"task_{task}" / f"{split}.npz")
+                state = _load_state(_cl_best_model(root, task))
+                weight_key, bias_key = _cl_head_keys(state, len(head_row))
+                class_ids = np.asarray(artifact.raw_class_ids, dtype=np.int64)
+                rows = [head_row[int(raw)] for raw in class_ids]
+                logits = np.asarray(artifact.logits, dtype=np.float64)
+                probabilities = np.asarray(artifact.probabilities, dtype=np.float64)
+                labels = np.asarray(artifact.labels, dtype=np.int64)
+                results.check("logits_vs_saved_probability", arm, member, task, split,
+                              float(np.abs(_softmax(logits) - probabilities).max()), PROBABILITY_TOLERANCE)
+                norms = head_row_norms(state, weight_key, rows)
+                biases = head_row_biases(state, bias_key, rows)
+                results.head_rows(split, arm, member, task, logits, labels, class_ids, task_of_class, norms, biases)
+                members.append({"labels": labels, "ids": np.asarray(artifact.sample_ids), "class_ids": class_ids,
+                                "probabilities": probabilities,
+                                "balanced": _balanced_probabilities(logits, norms, class_ids, task_of_class)})
+            class_ids = members[0]["class_ids"]
+            if any(not np.array_equal(m["class_ids"], class_ids) for m in members):
+                raise ValueError(f"CL members disagree on seen classes at task {task}.")
+            if split == "test":
+                if any(not (np.array_equal(m["ids"], members[0]["ids"])
+                            and np.array_equal(m["labels"], members[0]["labels"])) for m in members):
+                    raise ValueError(f"CL test predictions are not aligned at task {task}.")
+                labels = members[0]["labels"]
+                cil, til = _predict(np.mean([m["probabilities"] for m in members], axis=0),
+                                    labels, class_ids, task_of_class)
+                balanced = diagnostics.cil_predictions(np.mean([m["balanced"] for m in members], axis=0), class_ids)
+            else:
+                ids = np.concatenate([m["ids"] for m in members])
+                if len(np.unique(ids)) != len(ids):
+                    raise ValueError("CL validation folds overlap between members.")
+                labels = np.concatenate([m["labels"] for m in members])
+                parts = [_predict(m["probabilities"], m["labels"], class_ids, task_of_class) for m in members]
+                cil = np.concatenate([part[0] for part in parts])
+                til = np.concatenate([part[1] for part in parts])
+                balanced = np.concatenate([diagnostics.cil_predictions(m["balanced"], class_ids) for m in members])
+            cil_f1, _ = results.boundary(split, arm, task, labels, class_ids, task_of_class, cil, til, balanced)
+            packaged = layout.packaged.get((arm, task))
+            if split == "test" and packaged is not None:
+                results.check("cil_vs_packaged_macro_f1", arm, None, task, "test", abs(cil_f1 - packaged), 1e-9)
+        _log(f"{split}: done")
+
+
+# --------------------------------------------------------------------------- driver
 
 
 def run(root: Path, out: Path, device: str) -> Path:
     layout = detect_layout(root)
     if out.exists():
         raise FileExistsError(f"Diagnostics output already exists; never overwrite: {out}")
-    device = engine.resolve_device(device)
-    tasks = range(8)
-    probability_sum: dict[tuple[str, int], np.ndarray] = {}
-    balanced_sum: dict[tuple[str, int], np.ndarray] = {}
-    balanced_members: dict[tuple[str, int], int] = {}
-    stitched_sum: dict[int, np.ndarray] = {}
-    consistency_rows, head_rows, geometry_rows = [], [], []
-    reference = None
-    for member in MEMBERS:
-        config = json.loads((layout.expert_roots[member] / "run_config.json").read_text(encoding="utf-8"))
-        if int(config["member_id"]) != member:
-            raise ValueError(f"run_config.json of member {member} has member_id={config['member_id']}.")
-        _log(f"member={member} loading test inputs")
-        data = load_member(config, device)
-        if reference is None:
-            # Keep only the light, member-independent fields; never the inputs.
-            reference = argparse.Namespace(
-                labels=data.labels, sample_ids=data.sample_ids, rows_by_task=data.rows_by_task,
-                inverse=data.inverse, task_of_class=data.task_of_class,
-            )
-        elif not (np.array_equal(reference.sample_ids, data.sample_ids)
-                  and np.array_equal(reference.labels, data.labels)):
-            raise ValueError("Members disagree on the test samples.")
-
-        experts = {t: _load_state(layout.expert_roots[member] / "experts" / f"task_{t}.pt") for t in tasks}
-        expert_logits = {t: forward_logits(data, experts[t], device)[:, data.rows_by_task[t]] for t in tasks}
-        expert_classes = {t: np.asarray([data.inverse[r] for r in data.rows_by_task[t]], dtype=np.int64)
-                          for t in tasks}
-        if layout.base_files[member] is not None:
-            base = _load_state(layout.base_files[member])
-            for row in task_vector_geometry(base, experts, data.backbone_keys):
-                geometry_rows.append({"member": member, "base": layout.base_files[member].name, **row})
-        _log(f"member={member} experts evaluated")
-
-        for boundary in tasks:
-            seen_rows = sorted(r for t in range(boundary + 1) for r in data.rows_by_task[t])
-            class_ids = np.asarray([data.inverse[r] for r in seen_rows], dtype=np.int64)
-            keep = np.isin(data.labels, class_ids)
-            stitched = stitch_expert_logits(
-                {t: expert_logits[t][keep] for t in range(boundary + 1)}, expert_classes, class_ids)
-            _add(stitched_sum, boundary, _softmax(stitched))
-            for arm in layout.arms:
-                task_dir = arm.member_roots[member] / "merged" / f"task_{boundary}"
-                with np.load(task_dir / "test_predictions.npz", allow_pickle=False) as saved:
-                    if not (np.array_equal(saved["sample_id"], data.sample_ids[keep])
-                            and np.array_equal(saved["labels"], data.labels[keep])
-                            and np.array_equal(saved["class_ids"], class_ids)):
-                        raise ValueError(f"Saved predictions are not aligned: {task_dir}")
-                    probabilities = np.asarray(saved["probabilities"], dtype=np.float64)
-                _add(probability_sum, (arm.name, boundary), probabilities)
-                if not (task_dir / "model.pt").is_file():
-                    continue
-                state = _load_state(task_dir / "model.pt")
-                logits = forward_logits(data, state, device)[keep][:, seen_rows]
-                difference = float(np.abs(_softmax(logits) - probabilities).max())
-                consistency_rows.append({"check": "recomputed_vs_saved_probability", "arm": arm.name,
-                                         "member": member, "task": boundary, "max_abs_difference": difference,
-                                         "ok": difference <= PROBABILITY_TOLERANCE})
-                norms = head_row_norms(state, data.head_weight_key, seen_rows)
-                biases = head_row_biases(state, data.head_bias_key, seen_rows)
-                factors = diagnostics.task_balance_factors(norms, class_ids, data.task_of_class)
-                logit_stats = task_logit_statistics(logits, data.labels[keep], class_ids, data.task_of_class)
-                for task in range(boundary + 1):
-                    mask = np.asarray([data.task_of_class[int(c)] == task for c in class_ids])
-                    head_rows.append({"arm": arm.name, "member": member, "boundary": boundary, "task": task,
-                                      "mean_head_row_norm": float(norms[mask].mean()),
-                                      "mean_head_bias": float(biases[mask].mean()),
-                                      "balance_factor": factors[task], **logit_stats[task]})
-                balanced = diagnostics.balance_logits(logits, norms, class_ids, data.task_of_class)
-                _add(balanced_sum, (arm.name, boundary), _softmax(balanced))
-                balanced_members[(arm.name, boundary)] = balanced_members.get((arm.name, boundary), 0) + 1
-        _log(f"member={member} done")
-        del data, experts, expert_logits
-
-    assert reference is not None
-    summary_rows, old_new_rows, confusion_rows, ladder_rows = [], [], [], []
-    for boundary in tasks:
-        seen_rows = sorted(r for t in range(boundary + 1) for r in reference.rows_by_task[t])
-        class_ids = np.asarray([reference.inverse[r] for r in seen_rows], dtype=np.int64)
-        labels = reference.labels[np.isin(reference.labels, class_ids)]
-        stitched = stitched_sum[boundary] / len(MEMBERS)
-        expert_til = diagnostics.macro_f1(
-            labels, diagnostics.til_predictions(stitched, labels, class_ids, reference.task_of_class), class_ids)
-        expert_cil = diagnostics.macro_f1(labels, diagnostics.cil_predictions(stitched, class_ids), class_ids)
-        for arm in layout.arms:
-            probabilities = probability_sum[(arm.name, boundary)] / len(MEMBERS)
-            result = diagnostics.diagnose_boundary(
-                [probabilities], labels, class_ids, reference.task_of_class, new_task=boundary, kind="probabilities")
-            balanced = None
-            if balanced_members.get((arm.name, boundary)) == len(MEMBERS):
-                predictions = diagnostics.cil_predictions(balanced_sum[(arm.name, boundary)], class_ids)
-                balanced = diagnostics.macro_f1(labels, predictions, class_ids)
-            cil, til = result["cil_macro_f1"], result["til_macro_f1"]
-            summary_rows.append({
-                "arm": arm.name, "task": boundary, "seen_classes": len(class_ids), "test_samples": len(labels),
-                "cil_macro_f1": cil, "til_macro_f1": til, "balanced_macro_f1": balanced,
-                "til_minus_cil": til - cil, "balanced_minus_cil": None if balanced is None else balanced - cil,
-            })
-            old_new_rows.append({"arm": arm.name, "task": boundary, **result["old_new"]})
-            for row in result["task_confusion"]:
-                confusion_rows.append({"arm": arm.name, "task": boundary, **row})
-            ladder_rows.append({
-                "arm": arm.name, "task": boundary,
-                "a_expert_til": expert_til, "b_merged_til": til, "c_experts_cil": expert_cil, "d_merged_cil": cil,
-                "a_minus_b_weight_merge_loss": expert_til - til, "a_minus_c_head_competition_loss": expert_til - expert_cil,
-            })
-            packaged = layout.packaged.get((arm.name, boundary))
-            if packaged is not None:
-                consistency_rows.append({"check": "cil_vs_packaged_macro_f1", "arm": arm.name, "member": None,
-                                         "task": boundary, "max_abs_difference": abs(cil - packaged),
-                                         "ok": abs(cil - packaged) <= 1e-9})
-
+    results = Results()
+    _log(f"layout={layout.kind} arms={[arm.name for arm in layout.arms]}")
+    if layout.kind == "cl":
+        run_cl(layout, results)
+    else:
+        run_merging(layout, engine.resolve_device(device), results)
     out.mkdir(parents=True)
     frames = {
-        "cil_til_balanced.csv": pd.DataFrame(summary_rows),
-        "old_new_f1.csv": pd.DataFrame(old_new_rows),
-        "task_confusion.csv": pd.DataFrame(confusion_rows),
-        "merging_ladder.csv": pd.DataFrame(ladder_rows),
-        "task_head_norms.csv": pd.DataFrame(head_rows),
-        "task_vector_geometry.csv": pd.DataFrame(geometry_rows),
-        "consistency_check.csv": pd.DataFrame(consistency_rows).astype({"member": "Int64"}),
+        "cil_til_balanced.csv": pd.DataFrame(results.summary),
+        "old_new_f1.csv": pd.DataFrame(results.old_new),
+        "task_confusion.csv": pd.DataFrame(results.confusion),
+        "merging_ladder.csv": pd.DataFrame(results.ladder),
+        "task_head_norms.csv": pd.DataFrame(results.head),
+        "task_vector_geometry.csv": pd.DataFrame(results.geometry),
+        "consistency_check.csv": pd.DataFrame(results.consistency).astype({"member": "Int64"}),
     }
     for name, frame in frames.items():
         frame.to_csv(out / name, index=False)
@@ -374,55 +596,61 @@ def _markdown(frame: pd.DataFrame) -> str:
             return "—"
         return f"{value:.4f}" if isinstance(value, float) else str(value)
 
-    lines = ["| " + " | ".join(frame.columns) + " |", "|" + "---|" * len(frame.columns)]
+    lines = ["| " + " | ".join(map(str, frame.columns)) + " |", "|" + "---|" * len(frame.columns)]
     lines += ["| " + " | ".join(cell(value) for value in row) + " |" for row in frame.itertuples(index=False)]
     return "\n".join(lines) + "\n"
 
 
 def _summary(root: Path, layout: Layout, frames: dict[str, pd.DataFrame]) -> str:
-    final = 7
+    final = TASKS[-1]
     summary = frames["cil_til_balanced.csv"]
     ladder = frames["merging_ladder.csv"]
     confusion = frames["task_confusion.csv"]
     consistency = frames["consistency_check.csv"]
     geometry = frames["task_vector_geometry.csv"]
-    parts = [f"# Diagnostics: {root.name}\n", f"Layout: `{layout.kind}`. Ensemble of members 0, 1, 2. Task {final} = 178 classes.\n"]
-    failed = int((~consistency["ok"].astype(bool)).sum()) if not consistency.empty else 0
-    parts.append(f"## Consistency\n\n{len(consistency)} checks, {failed} failed. "
-                 "Read failures before trusting anything below.\n")
-    parts.append("## CIL / TIL / head-balanced Macro-F1 at the final task\n")
-    parts.append(_markdown(summary[summary.task == final].drop(columns=["task"])))
-    parts.append("\n## Expert ladder at the final task\n\n"
-                 "a expert+task ID, b merged+task ID, c experts without task ID (no merge), d merged without task ID.\n\n")
-    parts.append(_markdown(ladder[ladder.task == final][
-        ["arm", "a_expert_til", "b_merged_til", "c_experts_cil", "d_merged_cil"]]))
-    parts.append("\n## Share of test samples predicted into each task (final task, CIL)\n\n")
-    final_confusion = confusion[confusion.task == final]
-    if not final_confusion.empty:
-        shares = (final_confusion.groupby(["arm", "predicted_task"])["count"].sum()
-                  / final_confusion.groupby("arm")["count"].sum()).unstack("predicted_task")
-        shares.columns = [f"task_{int(column)}" for column in shares.columns]
-        parts.append(_markdown(shares.reset_index()))
     head = frames["task_head_norms.csv"]
-    parts.append("\n## Head at the final task (mean over members)\n\n"
-                 "own/rival: on samples of task t, mean max logit inside vs outside block t. "
-                 "own < rival means task t loses its own samples; rival_task_0_share is how often "
-                 "the winning rival belongs to task 0.\n\n")
-    final_head = head[head.boundary == final] if not head.empty else head
-    if final_head.empty:
-        parts.append("_(no final checkpoint)_\n")
-    else:
-        columns = ["mean_head_row_norm", "mean_head_bias", "own_max_logit", "rival_max_logit", "rival_task_0_share"]
-        parts.append(_markdown(final_head.groupby(["arm", "task"])[columns].mean().reset_index()))
+    failed = int((~consistency["ok"].astype(bool)).sum()) if not consistency.empty else 0
+    parts = [
+        f"# Diagnostics: {root.name}\n",
+        f"Layout: `{layout.kind}`. Task {final} = 178 classes. Test: mean of the three members' probabilities. "
+        "Validation: the three held-out folds concatenated (out-of-fold); choose head fixes on validation only.\n",
+        f"## Consistency\n\n{len(consistency)} checks, {failed} failed. Read failures before trusting anything below.\n",
+    ]
+    for split in SPLITS:
+        parts.append(f"\n# Split: {split}\n")
+        rows = summary[(summary.split == split) & (summary.task == final)] if not summary.empty else summary
+        parts.append("## CIL / TIL / head-balanced Macro-F1 at the final task\n")
+        parts.append(_markdown(rows.drop(columns=["split", "task"]) if not rows.empty else rows))
+        if not ladder.empty:
+            rows = ladder[(ladder.split == split) & (ladder.task == final)]
+            parts.append("\n## Expert ladder at the final task\n\n"
+                         "a expert+task ID, b merged+task ID, c experts without task ID (no merge), "
+                         "d merged without task ID.\n\n")
+            parts.append(_markdown(rows[["arm", "a_expert_til", "b_merged_til", "c_experts_cil", "d_merged_cil"]]))
+        rows = confusion[(confusion.split == split) & (confusion.task == final)] if not confusion.empty else confusion
+        if not rows.empty:
+            shares = (rows.groupby(["arm", "predicted_task"])["count"].sum()
+                      / rows.groupby("arm")["count"].sum()).unstack("predicted_task")
+            shares.columns = [f"task_{int(column)}" for column in shares.columns]
+            parts.append("\n## Share of samples predicted into each task (final task, CIL)\n\n")
+            parts.append(_markdown(shares.reset_index()))
+        rows = head[(head.split == split) & (head.boundary == final)] if not head.empty else head
+        parts.append("\n## Head at the final task (mean over members)\n\n"
+                     "own/rival: on samples of task t, mean max logit inside vs outside block t. own < rival means "
+                     "task t loses its own samples; rival_task_0_share is how often the winning rival is task 0.\n\n")
+        if rows.empty:
+            parts.append("_(no final checkpoint)_\n")
+        else:
+            columns = ["mean_head_row_norm", "mean_head_bias", "own_max_logit", "rival_max_logit", "rival_task_0_share"]
+            parts.append(_markdown(rows.groupby(["arm", "task"])[columns].mean().reset_index()))
     parts.append("\n## Task-vector geometry (all backbone parameters, mean over members)\n\n")
     if geometry.empty:
-        parts.append("Not available: this run did not save its merge base.\n")
+        parts.append("Not available for this run.\n")
     else:
         overall = geometry[geometry.layer == "all"]
         relative = overall[overall.metric == "relative_norm"].groupby("task_i")["value"].mean()
         cosine = overall[overall.metric == "cosine"]["value"]
-        parts.append(_markdown(pd.DataFrame({"task": relative.index.astype(int),
-                                             "relative_norm": relative.values})))
+        parts.append(_markdown(pd.DataFrame({"task": relative.index.astype(int), "relative_norm": relative.values})))
         if not cosine.empty:
             parts.append(f"\nPairwise cosine over members: mean {cosine.mean():.4f}, "
                          f"min {cosine.min():.4f}, max {cosine.max():.4f}.\n")

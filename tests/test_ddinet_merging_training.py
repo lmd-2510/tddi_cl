@@ -32,7 +32,9 @@ def _check_diagnostics(root, *, arms, geometry):
             "cil_til_balanced.csv", "old_new_f1.csv", "task_confusion.csv", "merging_ladder.csv",
             "task_head_norms.csv", "task_vector_geometry.csv", "consistency_check.csv", "SUMMARY.md"}
     summary = pd.read_csv(out / "cil_til_balanced.csv")
-    assert set(summary.arm) == arms and sorted(summary.task.unique()) == list(range(8))
+    assert set(summary.split) == {"validation", "test"}
+    test = summary[summary.split == "test"]
+    assert set(test.arm) == arms and sorted(test.task.unique()) == list(range(8))
     final = summary[summary.task == 7]
     assert (final.seen_classes == 178).all()
     assert (summary.til_macro_f1 >= 0).all() and (summary.til_macro_f1 <= 1).all()
@@ -41,21 +43,31 @@ def _check_diagnostics(root, *, arms, geometry):
     assert (first.til_macro_f1 == first.cil_macro_f1).all()
     # Head balancing is available wherever a final checkpoint exists.
     assert final.balanced_macro_f1.notna().all()
+    # Validation is out-of-fold: every development sample of the seen classes once.
+    validation = summary[summary.split == "validation"]
+    assert set(validation.arm) <= arms and (validation[validation.task == 7].samples
+                                            > test[test.task == 7].samples.iloc[0]).all()
     consistency = pd.read_csv(out / "consistency_check.csv")
     assert consistency.ok.astype(bool).all()
     assert {"recomputed_vs_saved_probability", "cil_vs_packaged_macro_f1"} <= set(consistency.check)
     ladder = pd.read_csv(out / "merging_ladder.csv")
-    np.testing.assert_allclose(ladder.d_merged_cil, summary.cil_macro_f1)
+    merged = ladder.merge(summary, on=["split", "arm", "task"])
+    np.testing.assert_allclose(merged.d_merged_cil, merged.cil_macro_f1)
+    np.testing.assert_allclose(merged.b_merged_til, merged.til_macro_f1)
     # At task 0 the stitched "experts" are expert 0 alone, so a and c coincide.
     assert (ladder[ladder.task == 0].a_expert_til == ladder[ladder.task == 0].c_experts_cil).all()
+    assert set(ladder.split) == {"validation", "test"}
     head = pd.read_csv(out / "task_head_norms.csv")
-    final_head = head[head.boundary == 7]
-    assert set(final_head.arm) == arms and sorted(final_head.task.unique()) == list(range(8))
-    assert final_head[["mean_head_row_norm", "mean_head_bias", "own_max_logit", "rival_max_logit"]].notna().all().all()
-    assert "## Head at the final task" in (out / "SUMMARY.md").read_text(encoding="utf-8")
+    for split in ("validation", "test"):
+        final_head = head[(head.boundary == 7) & (head.split == split)]
+        assert set(final_head.arm) <= arms and sorted(final_head.task.unique()) == list(range(8))
+        assert final_head[["mean_head_row_norm", "mean_head_bias", "own_max_logit",
+                           "rival_max_logit"]].notna().all().all()
+    text = (out / "SUMMARY.md").read_text(encoding="utf-8")
+    assert "## Head at the final task" in text and "# Split: validation" in text and "# Split: test" in text
     confusion = pd.read_csv(out / "task_confusion.csv")
-    counts = confusion[confusion.task == 7].groupby("arm")["count"].sum()
-    assert (counts == int(final.test_samples.iloc[0])).all()
+    counts = confusion[(confusion.task == 7) & (confusion.split == "test")].groupby("arm")["count"].sum()
+    assert (counts == int(test[test.task == 7].samples.iloc[0])).all()
     geometry_rows = pd.read_csv(out / "task_vector_geometry.csv") if geometry else None
     if geometry:
         assert {"relative_norm", "cosine"} <= set(geometry_rows.metric)
