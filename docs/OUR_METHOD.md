@@ -32,8 +32,8 @@ OPCM trong repo tính SVD trên độ lệch trọng số của model đã merge
 
 Giả thuyết là có thể tiếp nhận nhiều tín hiệu của expert mới hơn nếu chỉ hạn chế **mức suy giảm trên các hướng trội cũ**. Một cập nhật tăng cường hướng cũ được đi qua. Một cập nhật ngược hướng vẫn có thể đi qua một phần. Đây là cách kết hợp ý tưởng dùng hướng riêng của task và phân biệt dấu xung đột, với giới hạn đặt tương đối theo độ lớn từng hướng. Tính mới so với toàn bộ tài liệu và lợi ích trên DDI đều cần được đánh giá thêm. [Task Singular Vectors](https://arxiv.org/abs/2412.00081) · [TIES-Merging](https://arxiv.org/abs/2306.01708)
 
-1. Trong mỗi fold, train expert của các task từ cùng khởi tạo như OPCM. Model đầu tiên là expert task 0. Sau mỗi task mới, chỉ dùng expert hiện tại và model đã merge trước đó để cập nhật các trọng số backbone. Quá trình merge không cần mẫu cũ hoặc gradient.
-2. Xét một ma trận trọng số. Gọi $W_0$ là khởi tạo chung, $M$ là trọng số đã merge và $E$ là trọng số của expert mới. Thử cập nhật nội suy $D=(E-M)/2$. Lấy tối đa 8 bộ ba hướng riêng có giá trị dương lớn nhất $(u_i,s_i,v_i)$ của $M-W_0$ bằng SVD.
+1. Trong mỗi fold, train expert task 0 từ khởi tạo ngẫu nhiên, rồi dùng nó làm base $W_0$. Expert task 1–7 fine-tune độc lập từ base này. Task 0 không có task vector. Model đầu tiên là expert task 0. Sau mỗi task mới, chỉ dùng expert hiện tại và model đã merge trước đó để cập nhật các trọng số backbone. Quá trình merge không cần mẫu cũ hoặc gradient. Nhánh OPCM trong thí nghiệm này là biến thể base task 0 (`opcm_base="task0"`), khác với OPCM trung thành với paper trong bảng chính, nơi mọi expert xuất phát từ khởi tạo ngẫu nhiên.
+2. Xét một ma trận trọng số. Gọi $W_0$ là base task 0, $M$ là trọng số đã merge và $E$ là trọng số của expert mới. Thử cập nhật nội suy $D=(E-M)/2$. Lấy tối đa 8 bộ ba hướng riêng có giá trị dương lớn nhất $(u_i,s_i,v_i)$ của $M-W_0$ bằng SVD.
 3. Với từng hướng được chọn, tính $d_i=u_i^T D v_i$. Nếu $d_i < -0.1s_i$, nâng hệ số đó lên $-0.1s_i$. Ghép tất cả các thành phần bằng công thức
 
 $$

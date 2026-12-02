@@ -112,7 +112,12 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
             member_root = root / "opcm" / f"member_{member}"
         base = torch.load(member_root / "experts/task_0.pt", weights_only=True)["model_state"]
         calls = expert_inputs[member * 8:(member + 1) * 8]
-        if method == "opcm":
+        if method == "opcm" and paired:
+            # Task-0 base: expert 0 starts from the initialization, experts
+            # 1..7 all fine-tune from the saved task-0 expert.
+            assert calls[0][1] is not None and calls[0][1] != fold_state_digest(base)
+            assert all(digest == fold_state_digest(base) for _, digest in calls[1:])
+        elif method == "opcm":
             assert calls[0][1] is not None
             assert all(digest == calls[0][1] for _, digest in calls)
         elif method == "magmax":
@@ -138,7 +143,14 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
                 assert audit["batchnorm_policy"] == "expert_task0_state"
             else:
                 assert audit["batchnorm_uses_stored_samples"] is False
+            if paired:
+                assert audit["pretrained_reference"] == "task0_expert"
+                if task:
+                    assert set(audit["task_vector_norms_by_task"]) == {str(t) for t in range(1, task + 1)}
+            else:
+                assert "pretrained_reference" not in audit
         config = json.loads((member_root / "run_config.json").read_text())
+        assert config.get("opcm_base") == ("task0" if paired else None)
         if ddinet:
             assert config["model"]["hidden_dims"] == [1024, 512, 256, 128]
             assert config["ddinet_fingerprint_manifest_sha256"]
@@ -157,8 +169,11 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
         assert table[table.task == 7].seen_classes.tolist() == [178] * 3
         for member in range(3):
             audit = json.loads((root / f"audit/member_{member}/task_7.json").read_text())
-            reference = root / f"opcm/member_{member}/experts/shared_initialization.pt"
+            reference = root / f"opcm/member_{member}/experts/{our_comparison.REFERENCE_FILE}"
             assert audit["reference_sha256"] == fold_file_sha256(reference)
+            task0 = torch.load(root / f"opcm/member_{member}/experts/task_0.pt", weights_only=True)["model_state"]
+            saved_reference = torch.load(reference, weights_only=True)["model_state"]
+            assert fold_state_digest(saved_reference) == fold_state_digest(task0)
             for record in audit["shared_experts"]:
                 assert record["sha256"] == fold_file_sha256(root / record["path"])
             assert audit["methods"]["our"]["projected_layers"]
@@ -169,7 +184,7 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
         import numpy as np
         standalone = root / "standalone_last_member"
         args.outdir = standalone
-        merging.run_model_merging_member(args, engine=engine)
+        merging.run_model_merging_member(args, engine=engine, opcm_base=our_comparison.OPCM_BASE)
         for t in range(8):
             paired_member = root / "opcm/member_2"
             def state_digest(folder):

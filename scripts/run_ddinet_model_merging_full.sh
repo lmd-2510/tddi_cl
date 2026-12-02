@@ -131,7 +131,7 @@ worker() {
   echo "[MODEL] Morgan 2048-d, dropout 0.3, ReLU, BatchNorm singleton running-stat policy"
   case "$METHOD" in
     our)
-      echo "[MERGE] Compare OPCM, midpoint and OUR on one shared expert checkpoint per fold/task."
+      echo "[MERGE] Task-0 base: experts 1..7 fine-tune from the task-0 expert; compare OPCM(task0 base), midpoint and OUR on one shared expert checkpoint per fold/task."
       ;;
     opcm)
       echo "[MERGE] Shared-initialization experts; train current task, merge immediately, then expose next task; alpha=0.5"

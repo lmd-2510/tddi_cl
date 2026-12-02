@@ -279,9 +279,27 @@ def _train_expert(
     return model, best_state, epoch_rows
 
 
-def run_model_merging_member(args, *, engine, expert_trainer=None, paired_comparison=None) -> None:
+OPCM_BASES = ("shared_initialization", "task0")
+
+
+def run_model_merging_member(
+    args, *, engine, expert_trainer=None, paired_comparison=None, opcm_base="shared_initialization",
+) -> None:
+    """Train experts and merge them at every boundary.
+
+    ``opcm_base="task0"`` is a non-paper OPCM variant: the task-0 expert (trained
+    from the random initialization) becomes the pretrained reference, experts
+    1..7 fine-tune independently from it, and task 0 contributes no task vector.
+    The default keeps the paper-faithful shared random initialization.
+    """
+
     if args.method not in {TASK_ARITHMETIC_METHOD, TIES_METHOD, OPCM_METHOD, MAGMAX_METHOD}:
         raise ValueError(f"Unsupported model-merging method: {args.method}")
+    if opcm_base not in OPCM_BASES:
+        raise ValueError(f"Unsupported OPCM base: {opcm_base}")
+    if opcm_base != "shared_initialization" and args.method != OPCM_METHOD:
+        raise ValueError("opcm_base only applies to OPCM.")
+    task0_base = opcm_base == "task0"
     ddinet = args.variant == "ddinet_multiclass_cil"
     if paired_comparison is not None and (not ddinet or args.method != OPCM_METHOD):
         raise ValueError("The paired OUR comparison requires DDINet OPCM experts.")
@@ -393,6 +411,12 @@ def run_model_merging_member(args, *, engine, expert_trainer=None, paired_compar
                              "data/morgan_fingerprints.py", "data/ddinet_fingerprints.py", "eval/metrics.py")
             },
         }
+    task0_base_config = {
+        "opcm_base": "task0",
+        "method_policy": "frozen_fold_fixed_head_opcm_task0_base_sequential_v1",
+        "expert_generation": "independent_task_experts_from_task0_checkpoint",
+        "pretrained_reference": "task0_expert_trained_from_initialization",
+    } if task0_base else {}
     _dump_json(root / "run_config.json", {
         **ddinet_config,
         "method": args.method,
@@ -433,6 +457,7 @@ def run_model_merging_member(args, *, engine, expert_trainer=None, paired_compar
         "preprocessing_sha256": prep_hash,
         "task_file_sha256": fold_file_sha256(args.task_file),
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        **task0_base_config,
     })
     train_data: dict[int, tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]] = {}
     validation_data: dict[int, tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]] = {}
@@ -578,6 +603,11 @@ def run_model_merging_member(args, *, engine, expert_trainer=None, paired_compar
             )
             task_states[task_id] = expert_state
             epochs_by_task[str(task_id)] = epoch_rows
+            if task0_base and task_id == 0:
+                # The task-0 expert replaces the random initialization as the
+                # pretrained reference for experts 1..7 and every task vector.
+                pretrained_reference_state = {key: value.clone() for key, value in expert_state.items()}
+                _log("opcm_task0_base_ready pretrained_reference=task0_expert")
             if magmax_mode:
                 # Keep the raw sequential checkpoint for the next task;
                 # MagMax's merged model is not the fine-tuning initializer.
@@ -623,13 +653,17 @@ def run_model_merging_member(args, *, engine, expert_trainer=None, paired_compar
                 opcm_previous_state = merged_state
                 opcm_previous_lambda = 1.0
                 scope = inspect_neural_merge_scope(model)
-                opcm_task_vector_norms[0] = float(
+                task0_norm = float(
                     _state_vector_norm(
                         pretrained_reference_state,
                         task_states[0],
                         scope.backbone_parameter_keys,
                     )
                 )
+                if not task0_base:
+                    # In the task-0-base variant task 0 is the reference
+                    # itself and contributes no task vector.
+                    opcm_task_vector_norms[0] = task0_norm
                 merge_audit = {
                     "artifact_kind": "ddi_cil_sequential_opcm_boundary",
                     "base_task_id": 0,
@@ -644,9 +678,11 @@ def run_model_merging_member(args, *, engine, expert_trainer=None, paired_compar
                     "projection": {
                         "applied": False,
                         "reason": "task_0_is_the_first_sequential_expert",
-                        "task_vector_norm": opcm_task_vector_norms[0],
+                        "task_vector_norm": task0_norm,
                     },
                 }
+                if task0_base:
+                    merge_audit["pretrained_reference"] = "task0_expert"
                 model.load_state_dict(merged_state, strict=True)
             else:
                 assert opcm_previous_state is not None
@@ -669,10 +705,14 @@ def run_model_merging_member(args, *, engine, expert_trainer=None, paired_compar
                     task_states_by_task={task_id: task_states[task_id] for task_id in range(boundary + 1)},
                     rows_by_task=rows_by_task,
                     train_sample_counts_by_task={task_id: sample_counts[task_id] for task_id in range(boundary + 1)},
-                    task_vector_norms_by_task={task_id: opcm_task_vector_norms[task_id] for task_id in range(boundary + 1)},
+                    task_vector_norms_by_task={
+                        task_id: opcm_task_vector_norms[task_id]
+                        for task_id in range(1 if task0_base else 0, boundary + 1)
+                    },
                     upto_task_id=boundary,
                     previous_lambda=opcm_previous_lambda,
                     recipe=recipe,
+                    task0_is_base=task0_base,
                 )
                 merged_state = opcm_result.state_dict
                 merge_audit = opcm_result.audit
@@ -765,7 +805,7 @@ def run_model_merging_member(args, *, engine, expert_trainer=None, paired_compar
         "mean_task_macro_f1": float(np.mean([row["macro_f1"] for row in metrics_rows])),
         "expert_generation": (
             "sequential_finetuning_from_previous_task" if magmax_mode
-            else "independent_from_shared_initialization" if opcm_mode
+            else "independent_from_shared_initialization" if opcm_mode and not task0_base
             else "independent_from_task0_checkpoint"
         ),
         "sequential_merge": opcm_mode or magmax_mode,

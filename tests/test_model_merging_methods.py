@@ -234,6 +234,49 @@ def test_opcm_boundary_stitches_task_zero_head_and_reports_causal_audit():
     assert torch.equal(result.state_dict["head.weight"][2], task1["head.weight"][2])
 
 
+def test_opcm_task0_base_has_no_task0_vector_and_scales_over_later_tasks():
+    model = TinyMergeModel()
+    with torch.no_grad():
+        for value in model.parameters():
+            value.zero_()
+    task0 = _expert(_state(model), backbone_delta=[[1.0, 0.0], [0.0, 1.0]], rows={0: 10.0, 1: 11.0})
+    task1 = _expert(task0, backbone_delta=[[0.0, 2.0], [0.0, 0.0]], rows={2: 12.0, 3: 13.0})
+    common = dict(
+        pretrained_state=task0,
+        rows_by_task={0: [0, 1], 1: [2, 3], 2: [4, 5]},
+        recipe=ModelMergingRecipe.paper_opcm(),
+        task0_is_base=True,
+    )
+    # Boundary 1: the previous merged model is the base itself, so OPCM adds
+    # the whole first task vector and lambda stays 1.
+    first = merge_opcm_task_boundary(
+        model, previous_state=task0, task_state=task1, task_states_by_task={0: task0, 1: task1},
+        train_sample_counts_by_task={0: 20, 1: 10}, task_vector_norms_by_task={1: 2.0},
+        upto_task_id=1, previous_lambda=1.0, **common,
+    )
+    assert first.lambda_t == pytest.approx(1.0)
+    torch.testing.assert_close(first.state_dict["backbone.0.weight"], task1["backbone.0.weight"])
+    assert first.audit["pretrained_reference"] == "task0_expert"
+    assert set(first.audit["task_vector_norms_by_task"]) == {"1"}
+    assert torch.equal(first.state_dict["head.weight"][0], task0["head.weight"][0])
+    assert torch.equal(first.state_dict["head.weight"][2], task1["head.weight"][2])
+    with pytest.raises(ValueError, match="task vectors"):
+        merge_opcm_task_boundary(
+            model, previous_state=task0, task_state=task1, task_states_by_task={0: task0, 1: task1},
+            train_sample_counts_by_task={0: 20, 1: 10}, task_vector_norms_by_task={0: 0.0, 1: 2.0},
+            upto_task_id=1, previous_lambda=1.0, **common,
+        )
+    task2 = _expert(task0, backbone_delta=[[0.0, 0.0], [3.0, 0.0]], rows={4: 14.0, 5: 15.0})
+    second = merge_opcm_task_boundary(
+        model, previous_state=first.state_dict, task_state=task2,
+        task_states_by_task={0: task0, 1: task1, 2: task2},
+        train_sample_counts_by_task={0: 20, 1: 10, 2: 10}, task_vector_norms_by_task={1: 2.0, 2: 3.0},
+        upto_task_id=2, previous_lambda=first.lambda_t, **common,
+    )
+    assert second.audit["projection"]["average_task_vector_norm"] == pytest.approx(2.5)
+    assert torch.equal(second.state_dict["head.weight"][4], task2["head.weight"][4])
+
+
 def test_batchnorm_moments_use_weighted_total_variance_without_samples():
     model = TinyMergeModel(batchnorm=True)
     base = _state(model)

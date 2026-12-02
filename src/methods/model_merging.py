@@ -661,8 +661,13 @@ def merge_opcm_task_boundary(
     upto_task_id: int,
     previous_lambda: float,
     recipe: ModelMergingRecipe,
+    task0_is_base: bool = False,
 ) -> OPCMBoundaryResult:
-    """Merge the next expert into a causal OPCM state and compose fixed-head rows."""
+    """Merge the next expert into a causal OPCM state and compose fixed-head rows.
+
+    With ``task0_is_base`` the task-0 expert *is* ``pretrained_state``: it has
+    no task vector, so the adaptive-scaling norms cover tasks ``1..t`` only.
+    """
 
     if recipe.method != OPCM_METHOD:
         raise ValueError("merge_opcm_task_boundary requires an OPCM recipe.")
@@ -674,8 +679,9 @@ def merge_opcm_task_boundary(
             "OPCM boundary requires exactly the seen task experts; "
             f"expected={sorted(expected_tasks)}, got={sorted(task_states_by_task)}."
         )
-    if set(task_vector_norms_by_task) != expected_tasks:
-        raise ValueError("OPCM task-vector norms must cover exactly the seen tasks.")
+    vector_tasks = set(range(1 if task0_is_base else 0, upto_task_id + 1))
+    if set(task_vector_norms_by_task) != vector_tasks:
+        raise ValueError("OPCM task-vector norms must cover exactly the seen task vectors.")
     if set(train_sample_counts_by_task) != expected_tasks:
         raise ValueError("OPCM train sample counts must cover exactly the seen tasks.")
     for task_id, count in train_sample_counts_by_task.items():
@@ -739,10 +745,12 @@ def merge_opcm_task_boundary(
         },
         "task_vector_norms_by_task": {
             str(task_id): float(task_vector_norms_by_task[task_id])
-            for task_id in range(upto_task_id + 1)
+            for task_id in sorted(vector_tasks)
         },
         "projection": projection_audit,
     }
+    if task0_is_base:
+        audit["pretrained_reference"] = "task0_expert"
     return OPCMBoundaryResult(state_dict=merged, audit=audit, lambda_t=lambda_t)
 
 

@@ -1,4 +1,9 @@
-"""Run three causal merge trajectories on one set of DDINet OPCM experts per fold."""
+"""Run three causal merge trajectories on one set of DDINet OPCM experts per fold.
+
+All three arms use the task-0 base: the task-0 expert is the reference W0,
+experts 1..7 fine-tune independently from it, and OPCM runs as the
+``opcm_base="task0"`` variant of ``run_model_merging_member``.
+"""
 import json
 from pathlib import Path
 import sys
@@ -17,6 +22,8 @@ from src.training import train_cil as engine
 
 
 METHODS = ("opcm", "average", "our")
+OPCM_BASE = "task0"
+REFERENCE_FILE = "task0_base_reference.pt"
 
 
 def prediction_path(root, method, member, task):
@@ -53,7 +60,7 @@ class PairedComparison:
         classes = [inverse[row] for row in seen]
         new_classes = [inverse[row] for row in new_rows]
         if boundary == 0:
-            init_path = self.root / f"opcm/member_{self.member}/experts/shared_initialization.pt"
+            init_path = self.root / f"opcm/member_{self.member}/experts/{REFERENCE_FILE}"
             torch.save({"model_state": reference}, init_path)
             self.reference_sha256 = fold_file_sha256(init_path)
 
@@ -114,7 +121,8 @@ def package(root):
     rows, review = [], []
     configs = [json.loads((root / f"opcm/member_{m}/run_config.json").read_text()) for m in range(3)]
     for m, config in enumerate(configs):
-        if (config["member_id"] != m or config["method"] != "opcm" or config["protocol"] != "head_to_tail"
+        if (config["member_id"] != m or config["method"] != "opcm" or config.get("opcm_base") != OPCM_BASE
+                or config["protocol"] != "head_to_tail"
                 or config["experiment_seed"] != 0 or config["fold_seed"] != 42
                 or config["model"]["variant"] != "ddinet_multiclass_cil"):
             raise ValueError(f"Unexpected comparison source in member {m}")
@@ -161,6 +169,7 @@ def package(root):
     final = frame[frame.task == 7].set_index("method").macro_f1.to_dict()
     summary = root / "comparison_summary.json"
     training._dump_json(summary, {"protocol": "head_to_tail", "backbone": "ddinet", "seed": 0, "fold_seed": 42,
+                                  "opcm_base": OPCM_BASE,
                                   "rank": RANK, "retreat": RETREAT, "step": STEP, "final_ensemble_macro_f1": final,
                                   "our_minus_opcm": final["our"] - final["opcm"],
                                   "our_minus_average": final["our"] - final["average"]})
@@ -183,7 +192,8 @@ def main(argv):
         raise ValueError("Expected a full seed-0 head-to-tail run with fold seed 42")
     root = Path(args.outdir).parent
     args.outdir = root / "opcm" / f"member_{args.member_id}"
-    training.run_model_merging_member(args, engine=engine, paired_comparison=PairedComparison(root, args.member_id))
+    training.run_model_merging_member(args, engine=engine, paired_comparison=PairedComparison(root, args.member_id),
+                                      opcm_base=OPCM_BASE)
 
 
 if __name__ == "__main__":
