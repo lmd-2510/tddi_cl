@@ -7,8 +7,8 @@ PYTHON="${CIL_PYTHON:-$PROJECT_ROOT/.venv/bin/python}"
 METHOD="${1:-}"
 ACTION="${2:-check}"
 case "$METHOD" in
-  task_arithmetic|ties|opcm|magmax) ;;
-  *) echo "Usage: $0 {task_arithmetic|ties|opcm|magmax} {check|start|status|follow|package}"; exit 2 ;;
+  task_arithmetic|ties|opcm|magmax|our) ;;
+  *) echo "Usage: $0 {task_arithmetic|ties|opcm|magmax|our} {check|start|status|follow|package}"; exit 2 ;;
 esac
 
 TRAIN="$PROJECT_ROOT/data/train_extracted.parquet"
@@ -41,7 +41,9 @@ check() {
   cd "$PROJECT_ROOT"
   # This action reuses the existing DDINet preparation entry point.
   CIL_PYTHON="$PYTHON" bash scripts/run_ewc_ddinet_head_to_tail_full.sh prepare
-  "$PYTHON" - "$PROJECT_ROOT" "$METHOD" <<'PY'
+  local expert_method="$METHOD"
+  if [[ "$METHOD" == our ]]; then expert_method=opcm; fi
+  "$PYTHON" - "$PROJECT_ROOT" "$expert_method" <<'PY'
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -90,7 +92,13 @@ PY
 
 member_command() {
   local member="$1" output="$2"
-  "$PYTHON" "$PROJECT_ROOT/src/training/train_cil.py" \
+  local expert_method="$METHOD"
+  local entry=("$PROJECT_ROOT/src/training/train_cil.py")
+  if [[ "$METHOD" == our ]]; then
+    entry=(-m src.training.our_comparison member)
+    expert_method=opcm
+  fi
+  "$PYTHON" "${entry[@]}" \
     --train "$TRAIN" --validation "$VALIDATION" --test "$TEST" \
     --feature-cols "$FEATURE_COLUMNS" --task-file "$TASK_FILE" \
     --fold-assignments "$FOLD_ROOT/fold_assignments.parquet" --fold-manifest "$FOLD_ROOT/fold_manifest.json" \
@@ -98,7 +106,7 @@ member_command() {
     --preprocessing-policy raw_identity --source-shard-cache-root "$SOURCE_CACHE" \
     --ddinet-fingerprint-cache "$FINGERPRINT_CACHE" --variant ddinet_multiclass_cil \
     --member-id "$member" --seed 0 --fold-seed 42 --device cuda --stop-after-task 7 \
-    --outdir "$output/member_${member}" --method "$METHOD" --loss-variant cross_entropy \
+    --outdir "$output/member_${member}" --method "$expert_method" --loss-variant cross_entropy \
     --batch-size 64 --effective-batch-size 1024 --evaluation-batch-size 512 \
     --epochs 30 --patience 5 --lr 0.001 --weight-decay 0.0001 \
     --dropout 0.3 --activation relu --norm none
@@ -106,7 +114,11 @@ member_command() {
 
 package_output() {
   local output="$1"
-  "$PYTHON" "$PROJECT_ROOT/src/training/model_merging_ensemble.py" --root "$output" --method "$METHOD" || return $?
+  if [[ "$METHOD" == our ]]; then
+    (cd "$PROJECT_ROOT" && "$PYTHON" -m src.training.our_comparison package "$output") || return $?
+  else
+    "$PYTHON" "$PROJECT_ROOT/src/training/model_merging_ensemble.py" --root "$output" --method "$METHOD" || return $?
+  fi
   sha256sum "$output/${output##*/}_metrics_review.zip" > "$output/${output##*/}_metrics_review.zip.sha256"
 }
 
@@ -118,6 +130,9 @@ worker() {
   echo "[RECIPE] $METHOD + DDINet 128-d + fixed 178 head + head-to-tail + members 0,1,2"
   echo "[MODEL] Morgan 2048-d, dropout 0.3, ReLU, BatchNorm singleton running-stat policy"
   case "$METHOD" in
+    our)
+      echo "[MERGE] Compare OPCM, midpoint and OUR on one shared expert checkpoint per fold/task."
+      ;;
     opcm)
       echo "[MERGE] Shared-initialization experts; train current task, merge immediately, then expose next task; alpha=0.5"
       ;;
@@ -184,7 +199,9 @@ status() {
   fi
   echo "[OUTPUT] $output"
   for member in 0 1 2; do
-    if [[ -f "$output/member_${member}/run_summary.json" ]]; then
+    local member_root="$output"
+    if [[ "$METHOD" == our ]]; then member_root="$output/opcm"; fi
+    if [[ -f "$member_root/member_${member}/run_summary.json" ]]; then
       echo "M${member}: completed"
     else
       echo "M${member}: pending or in progress"

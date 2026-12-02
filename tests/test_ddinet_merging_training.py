@@ -14,14 +14,19 @@ from src.models.ddinet_member import DDINetMember, DDINetMemberConfig, DDINET_SI
 from src.models.tddi_paper_member import TDDIPaperMember, TDDIPaperMemberConfig
 from src.training import train_cil as engine
 from src.training import model_merging_training as merging
+from src.training import our_comparison
 from src.training.model_merging_ensemble import build_ensemble
 from src.training.replay_checkpoint import fold_state_digest
 
 
 @pytest.mark.parametrize("data", ["full_test"], indirect=True)
-@pytest.mark.parametrize("method", ["task_arithmetic", "ties", "opcm", "magmax"])
-@pytest.mark.parametrize("variant", ["ddinet_multiclass_cil", "tddi_paper_member", "mfp_siamese_member"])
+@pytest.mark.parametrize(("variant", "method"),
+                         [(v, m) for v in ("ddinet_multiclass_cil", "tddi_paper_member", "mfp_siamese_member")
+                          for m in ("task_arithmetic", "ties", "opcm", "magmax")] + [("ddinet_multiclass_cil", "our")])
 def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, method, variant):
+    paired = method == "our"
+    if paired:
+        method = "opcm"
     ddinet = variant == "ddinet_multiclass_cil"
     mfp = variant == "mfp_siamese_member"
     cache_root = data["root"] / "fingerprints"
@@ -98,8 +103,13 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
             "--outdir", str(root / f"member_{member}"), "--stop-after-task", "7",
         ])
         args = engine.parse_args(command[1:])
-        merging.run_model_merging_member(args, engine=engine)
+        if paired:
+            our_comparison.main(["member", *command[1:]])
+        else:
+            merging.run_model_merging_member(args, engine=engine)
         member_root = root / f"member_{member}"
+        if paired:
+            member_root = root / "opcm" / f"member_{member}"
         base = torch.load(member_root / "experts/task_0.pt", weights_only=True)["model_state"]
         calls = expert_inputs[member * 8:(member + 1) * 8]
         if method == "opcm":
@@ -138,6 +148,40 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
         else:
             assert "ddinet_fingerprint_manifest_sha256" not in config
 
+    if paired:
+        import pandas as pd
+        from src.data.stratified_folds import fold_file_sha256
+        our_comparison.main(["package", str(root)])
+        table = pd.read_csv(root / "macro_f1_comparison.csv")
+        assert len(table) == 24 and table.loc[table.task == 0, "macro_f1"].nunique() == 1
+        assert table[table.task == 7].seen_classes.tolist() == [178] * 3
+        for member in range(3):
+            audit = json.loads((root / f"audit/member_{member}/task_7.json").read_text())
+            reference = root / f"opcm/member_{member}/experts/shared_initialization.pt"
+            assert audit["reference_sha256"] == fold_file_sha256(reference)
+            for record in audit["shared_experts"]:
+                assert record["sha256"] == fold_file_sha256(root / record["path"])
+            assert audit["methods"]["our"]["projected_layers"]
+            for arm in ("our", "average"):
+                final = torch.load(root / f"{arm}/member_{member}/merged/task_7/model.pt", weights_only=True)
+                assert len(final["active_rows"]) == 178 and final["method"] == arm
+        # Running the extra arms must not change the experts or OPCM baseline.
+        import numpy as np
+        standalone = root / "standalone_last_member"
+        args.outdir = standalone
+        merging.run_model_merging_member(args, engine=engine)
+        for t in range(8):
+            paired_member = root / "opcm/member_2"
+            def state_digest(folder):
+                saved = torch.load(folder / f"experts/task_{t}.pt", weights_only=True)
+                return fold_state_digest(saved["model_state"])
+            assert state_digest(standalone) == state_digest(paired_member)
+            relative = f"merged/task_{t}/test_predictions.npz"
+            with np.load(standalone / relative) as single, np.load(paired_member / relative) as comparison:
+                np.testing.assert_array_equal(single["probabilities"], comparison["probabilities"])
+        with ZipFile(root / f"{root.name}_metrics_review.zip") as review:
+            assert all(name.endswith((".json", ".csv")) for name in review.namelist())
+        return
     archive = build_ensemble(root, method=method)
     with ZipFile(archive) as zipped:
         names = zipped.namelist()

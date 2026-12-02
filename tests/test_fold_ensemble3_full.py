@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Sequence
 
@@ -28,6 +29,34 @@ def _config(tmp_path: Path):
         ORDERED_CONFIG,
         overrides={"output_root": tmp_path / "full"},
     )
+
+
+def test_parquet_paths_across_server_and_legacy_layouts(tmp_path: Path) -> None:
+    for name in ("configs/eval_macro_f1_entropy.json", "study_assets/task_protocols/head_to_tail_tasks.json"):
+        dest = tmp_path / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ORDERED_CONFIG.resolve().parents[1] / name, dest)
+    splits = ("train", "validation", "test")
+    data = tmp_path / "data"
+    data.mkdir()
+    for split in splits:
+        (data / f"{split}_extracted.parquet").touch()
+    config = load_full_config(ORDERED_CONFIG, project_root=tmp_path, overrides={"method": "er"})
+    for member in MEMBER_IDS:
+        command = shared.member_command(config, member)
+        for split in splits:
+            assert _arg(command, f"--{split}") == str(data / f"{split}_extracted.parquet")
+    (tmp_path / "train_extracted.parquet").touch()
+    explicit = tmp_path / "held-out.parquet"
+    config = load_full_config(ORDERED_CONFIG, project_root=tmp_path, overrides={"test": explicit})
+    assert config["inputs"]["test"] == str(explicit)
+    for split in ("train", "validation"):
+        assert config["inputs"][split] == str(data / f"{split}_extracted.parquet")
+    for split in ("validation", "test"):
+        (tmp_path / f"{split}_extracted.parquet").touch()
+    config = load_full_config(ORDERED_CONFIG, project_root=tmp_path)
+    for split in splits:
+        assert config["inputs"][split] == str(tmp_path / f"{split}_extracted.parquet")
 
 
 def _inspector(states: dict[int, str], resume: Path | None = None):

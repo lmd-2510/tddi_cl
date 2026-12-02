@@ -279,10 +279,12 @@ def _train_expert(
     return model, best_state, epoch_rows
 
 
-def run_model_merging_member(args, *, engine, expert_trainer=None) -> None:
+def run_model_merging_member(args, *, engine, expert_trainer=None, paired_comparison=None) -> None:
     if args.method not in {TASK_ARITHMETIC_METHOD, TIES_METHOD, OPCM_METHOD, MAGMAX_METHOD}:
         raise ValueError(f"Unsupported model-merging method: {args.method}")
     ddinet = args.variant == "ddinet_multiclass_cil"
+    if paired_comparison is not None and (not ddinet or args.method != OPCM_METHOD):
+        raise ValueError("The paired OUR comparison requires DDINet OPCM experts.")
     mfp = args.variant == "mfp_siamese_member"
     if mfp:
         if args.mfp_fingerprint_cache is None:
@@ -584,13 +586,17 @@ def run_model_merging_member(args, *, engine, expert_trainer=None) -> None:
                 {"model_state": expert_state, "task_id": task_id, "owned_rows": owned_rows},
                 root / "experts" / f"task_{task_id}.pt",
             )
+            if paired_comparison is not None:
+                path = root / "experts" / f"task_{task_id}.pt"
+                task_states[task_id] = torch.load(path, map_location="cpu", weights_only=True)["model_state"]
+                paired_comparison.record_expert(path, validation_data[task_id][:2], epoch_rows)
             _log(
                 f"expert_saved task={task_id} path=experts/task_{task_id}.pt "
                 f"online_before_merge=True method={args.method}"
             )
             if base_state is None:
                 base_state = expert_state
-            if mfp or expert_trainer is not None:
+            if mfp or expert_trainer is not None or paired_comparison is not None:
                 train_data.clear()
                 validation_data.clear()
                 _log(f"released expert training/validation arrays task={task_id} before merge")
@@ -734,6 +740,17 @@ def run_model_merging_member(args, *, engine, expert_trainer=None) -> None:
             probabilities=outputs.probabilities,
             class_ids=outputs.class_ids,
         )
+        if paired_comparison is not None:
+            # Evaluation can consume DataLoader RNG even with shuffle=False.
+            # Keep the next independent expert's initialization/dropout stream intact.
+            with torch.random.fork_rng(devices=[device] if torch.device(device).type == "cuda" else []):
+                paired_comparison.evaluate_boundary(
+                    boundary=boundary, model=model, reference=pretrained_reference_state,
+                    expert=task_states[boundary], opcm=merged_state, keys=scope.backbone_parameter_keys,
+                    global_map=global_map, rows_by_task=rows_by_task, device=device,
+                    batch_size=args.evaluation_batch_size, test_values=test_values[keep],
+                    test_labels=test_labels[keep], sample_ids=np.asarray(test_metadata["sample_id"])[keep],
+                )
         _log(
             f"merge_complete boundary={boundary} test_samples={int(keep.sum())} "
             f"macro_f1={float(metric['macro_f1']):.6f}"

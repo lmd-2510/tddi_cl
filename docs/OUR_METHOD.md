@@ -1,76 +1,58 @@
-# OUR · Experience Replay với hiệu chỉnh điểm theo lớp
+# OUR · Continual model merging bằng phép chiếu có giới hạn
 
-**Mục tiêu chính là Full Macro-F1 của ensemble ở task 7**, trên toàn bộ mẫu test của 178 loại tương tác, với coverage 100%. `our` là tên thử nghiệm cho cách ghép dưới đây. Ba backbone dùng cùng một quy tắc chọn lớp.
+Đã triển khai cho DDINet head-to-tail. Chỉ tiêu chính là Full Macro-F1 của ensemble ba member trên 178 lớp ở task 7. Đối chứng thuật toán là OPCM và phép nội suy trọng số đơn giản.
 
-## Vì sao bắt đầu từ ER
-
-ER đứng đầu cả sáu cột trong bảng hiện tại. Các số dưới đây là **kết quả ER đã đo**. [Bảng Macro-F1 của nghiên cứu](MACRO_F1_METHOD_BACKBONE_COMPARISON.md)
-
-| Protocol | T-DDI | DDINet | MFP-Siamese |
-| --- | ---: | ---: | ---: |
-| Head-to-tail | 0.500563 | 0.521134 | 0.653147 |
-| Shuffled, seed 0 | 0.487344 | 0.609275 | 0.673832 |
-
-Điều có thể rút ra là ER tạo được một mốc so sánh mạnh trên cả ba backbone. Điều cần kiểm chứng là **ER có học được tín hiệu về lớp hiếm nhưng vẫn chọn nhầm lớp vì điểm giữa các lớp chưa cân bằng hay không**. Nếu đặc trưng của hai loại tương tác vốn không phân biệt được, thay đổi điểm ở đầu ra có thể ít tác dụng.
-
-Ở task 7 có 158 lớp cũ và 20 lớp mới. ER trong repo lấy số lượt replay bằng số lượt lấy mẫu hiện tại trong mỗi epoch. Tính trung bình theo lớp, một lớp mới nhận số lượt xuất hiện gấp `158/20 = 7.9` lần một lớp cũ. Từng lớp cụ thể còn lệch do tần suất trong mỗi nhóm. Đây là ví dụ về phân bố mẫu khi train, chưa đủ để kết luận mô hình luôn thiên về lớp mới.
-
-## Những ý tưởng kế thừa
-
-| Công trình | Phần dùng cho OUR |
-| --- | --- |
-| Chaudhry et al., *On Tiny Episodic Memories in Continual Learning* (2019) | Dùng ER học chung từ dữ liệu task hiện tại và ví dụ trong bộ nhớ. OUR dùng đúng sampler và ngân sách ER đã chạy trên DDI. [Paper ER](https://arxiv.org/abs/1902.10486) |
-| Wu et al., *Large Scale Incremental Learning* (CVPR 2019) | BiC cho thấy có thể học phép sửa độ lệch giữa điểm lớp cũ và mới trên validation. OUR dùng một hệ số cho tỷ lệ giữa hai nhóm sau khi đã có xác suất. [Paper BiC](https://arxiv.org/abs/1905.13260) |
-| Menon et al., *Long-tail Learning via Logit Adjustment* (ICLR 2021) | Điều chỉnh logit dựa trên tần suất lớp. OUR tách tần suất thành phần giữa nhóm và phần bên trong nhóm, rồi chọn riêng độ mạnh của từng phần bằng validation Macro-F1. [Paper logit adjustment](https://openreview.net/pdf?id=37nvvqkCo5) |
-
-Phần đề xuất cho thí nghiệm DDI là phép tách hai thành phần theo cách ER lấy mẫu, áp dụng sau ensemble và giữ ER nguyên bản trong tập phương án để đối chứng. Muốn khẳng định tính mới so với toàn bộ tài liệu hoặc lợi thế thực nghiệm cần thêm bằng chứng.
-
-## Dữ liệu đi như thế nào
-
-1. Mỗi member học bằng ER, fixed head 178 lớp và chỉ mở các lớp đã gặp. Giữ nguyên preprocessing, optimizer và lịch train của ER cho backbone đó. Bộ nhớ ER là 27.778 ví dụ/member, tổng cộng 83.334 slot cho ba member.
-2. Sau mỗi task, lấy dự đoán validation trên các lớp đã gặp. Mỗi mẫu chỉ có một dự đoán từ member giữ fold đó làm validation. Ghép ba phần này tạo thành tập *out-of-fold* (OOF). Tần suất và hai hệ số đều lấy từ OOF ở đúng task đang xét.
-3. Thử các mức hiệu chỉnh trên OOF, chọn mức có Full Macro-F1 cao nhất rồi ghi vào `task_<t>/frozen_rule.json`. Ở task 0 chỉ có nhóm mới nên chỉ thử phần bên trong nhóm.
-4. Trên test, ba member dự đoán cho cùng một mẫu. Lấy xác suất trung bình của ba member, áp dụng quy tắc đã lưu, chọn lớp có điểm cao nhất. Mỗi mẫu đều nhận một nhãn. Khi dùng trên mẫu mới, cần lưu một hệ số cho mỗi lớp đã thấy, tối đa 178 hệ số. Trọng số dùng để train task kế tiếp vẫn là trọng số ER.
-
-OUR cần nhãn validation của **các lớp đã thấy** như protocol trong repo cho phép. Khi đánh giá bộ nhớ, cần ghi riêng quyền truy cập validation này cùng với ngân sách replay. OOF dùng một member/mẫu, còn test dùng trung bình ba member. Thay đổi này có thể làm mức hiệu chỉnh tốt nhất trên OOF kém hiệu quả hơn trên test.
-
-## Quy tắc và điều chứng minh được
-
-Gọi $C_t$ là tập các lớp đã thấy ở task $t$, $K$ là số lớp trong tập đó, $K_g$ là số lớp trong nhóm $g$ (cũ hoặc mới), và $p_c(x)$ là xác suất ER của lớp $c$. Đặt $w_g=1/2$ khi có hai nhóm và $w_g=1$ ở task 0. Gọi $n_c$ là số mẫu OOF của lớp $c$ và $N_g$ là tổng số mẫu OOF của nhóm. Tần suất trong nhóm được ước lượng bằng $h_{c|g}=(n_c+1)/(N_g+K_g)$. Phép cộng một cho phép xử lý cả lớp có số mẫu OOF bằng 0. Đây là ước lượng cho phân bố trong từng nhóm, nên có thể khác thành phần thực tế trong reservoir.
-
-$$
-u_g=\frac{K_g/K}{w_g},\qquad
-v_c=\frac{1}{K_g h_{c|g}},\qquad
-\hat y(x)=\arg\max_{c\in C_t} p_c(x)\,u_{g(c)}^a\,v_c^b.
-$$
-
-- $a$ điều khiển chênh lệch **cũ/mới**, thử 0, 0.5, −0.5, 1 và −1. Cả hai dấu đều có mặt vì hướng lệch thực tế có thể khác theo backbone hoặc task.
-- $b$ điều khiển chênh lệch **giữa các lớp cùng nhóm**, thử 0, 0.5 và 1. Với $b>0$, hai lớp cùng nhóm có xác suất ER gần bằng nhau sẽ nghiêng về lớp ít mẫu hơn.
-- $(a,b)=(0,0)$ cho đúng quyết định ER, kể cả khi hai xác suất làm tròn bằng nhau trong file xuất. Khi nhiều ứng viên cùng điểm OOF, ưu tiên $|a|+b$ nhỏ nhất, tiếp theo là $|a|$ nhỏ nhất, sau đó dùng thứ tự cố định của lưới trên.
-
-**1. Ý nghĩa của việc bù phân bố.** Với $a=b=1$, nhân hai tỷ lệ cho $u_g v_c=1/(K w_g h_{c|g})$. Đặt $q_c=w_g h_{c|g}$. Nếu xác suất ER đã được hiệu chuẩn theo phân bố lấy mẫu $q$ và phân bố đặc trưng trong mỗi lớp ổn định, quy tắc Bayes cho $p_c(x)\propto p(x|c)q_c$. Nhân với $1/(Kq_c)$ làm điểm mới tỷ lệ với $p(x|c)$. Chọn điểm lớn nhất khi đó tối ưu độ chính xác dưới phân bố lớp đồng đều, tương ứng với trung bình recall theo lớp. Macro-F1 còn phụ thuộc false positive của từng lớp, vì vậy mức hiệu chỉnh cho DDI được chọn trực tiếp theo Macro-F1. [Cơ sở của điều chỉnh theo prior](https://openreview.net/pdf?id=37nvvqkCo5)
-
-**2. Quan hệ với ER trên tập chọn.** Gọi $F(a,b)$ là Macro-F1 đo trên toàn bộ OOF ở một task. Vì lưới chứa $(0,0)$, ta có $\max_{a,b}F(a,b)\ge F(0,0)=F_{\rm ER}$. Bất đẳng thức đúng trên OOF đã dùng để chọn. Chênh lệch test có thể dương, bằng 0 hoặc âm. Đặc biệt, các fold validation cũng được dùng để chọn checkpoint ER, nên điểm test ghép cặp mới là phép so sánh chính.
-
-## Chạy head-to-tail
-
-Từ thư mục gốc repo trên server đã cập nhật code, chạy T-DDI trước.
+## Chạy trên server
 
 ```bash
 source .venv/bin/activate
-bash scripts/run_our_head_to_tail_full.sh check tddi
-bash scripts/run_our_head_to_tail_full.sh start tddi
-bash scripts/run_our_head_to_tail_full.sh status tddi
+bash scripts/run_our_ddinet_head_to_tail_full.sh check
+bash scripts/run_our_ddinet_head_to_tail_full.sh start
+bash scripts/run_our_ddinet_head_to_tail_full.sh status
+bash scripts/run_our_ddinet_head_to_tail_full.sh follow
 ```
 
-- Nếu `check` in `[REUSE ER]`, chương trình đã tìm được run ER có manifest và đủ 16 file dự đoán OOF/test của 8 task. Chương trình kiểm tra hash khi đọc, dùng CPU để hiệu chỉnh và chỉ ghi sang thư mục OUR. Có thể đặt `export ER_RUN_ROOT=/duong/dan/toi/run_ER` trước khi chạy để chỉ định đúng run gốc. File ZIP chỉ có metric không chứa đủ xác suất để dùng cách này.
-- Nếu thấy `[TRAIN/RESUME ER]`, chương trình dùng CUDA và pipeline ER của repo để tạo ba member cùng các dự đoán trong `outputs/our_<backbone>_head_to_tail_seed0/base_er/`. Bước `check` sẽ liệt kê asset nào còn thiếu. Muốn tiếp tục sau gián đoạn, dùng `bash scripts/run_our_head_to_tail_full.sh resume tddi`. Để theo dõi log trực tiếp, dùng `bash scripts/run_our_head_to_tail_full.sh follow tddi`.
-- Đổi đối số cuối thành `ddinet` hoặc `mfp` để thử backbone tương ứng. Nếu đã đặt `ER_RUN_ROOT`, hãy đổi sang thư mục ER của đúng backbone hoặc chạy `unset ER_RUN_ROOT` để tự tìm. Lệnh `run` chạy ở foreground, thuận tiện khi xếp các backbone nối tiếp nhau trên một GPU.
+Mỗi lần `start` tạo run mới, train 8 expert cho mỗi fold (24 checkpoint cho ba nhánh dùng chung). Mỗi expert dùng chung khởi tạo trong fold và chọn epoch bằng validation Macro-F1 trên lớp của task đó. Sau khi lưu và đọc lại checkpoint, cả ba nhánh merge ngay ở cùng boundary, dùng cùng head và thống kê BatchNorm. Run lưu khởi tạo và expert vào `opcm/member_<m>/experts/`.
 
-## Đọc kết quả
+Kết quả chính nằm trong `comparison_summary.json` và ba hàng task 7 của `macro_f1_comparison.csv`. Mỗi nhánh lấy xác suất trung bình của ba member trên cùng ID mẫu test trước khi tính Macro-F1. File `audit/member_<m>/task_<t>.json` ghi các chẩn đoán validation, SHA256 checkpoint dùng chung và số hướng OUR phải giới hạn ở từng ma trận. ZIP để review chỉ gồm JSON và CSV.
 
-File `outputs/our_<backbone>_head_to_tail_seed0/final_results/ensemble3_ordered_paper_table.csv` có một hàng cho mỗi task. **Hàng `task_id=7`, cột `full_macro_f1`** là số để điền vào bảng so sánh. Cột `er_macro_f1` là điểm ER chấm trên cùng mẫu và cùng checkpoint. `delta_vs_er` là hiệu OUR trừ ER trên thang 0–1.
+## Điều cần kiểm chứng
 
-Dùng `group_only_macro_f1` và `within_only_macro_f1` để xem hiệu quả khi chỉ bật từng thành phần. Các cột `er_old_macro_f1`, `our_old_macro_f1`, `er_new_macro_f1`, `our_new_macro_f1` giúp phân biệt tiến bộ ở lớp cũ và mới. Mỗi nhóm lấy trung bình F1 của các lớp trong nhóm, với false positive/negative tính trên **toàn bộ** test. Task 0 chưa có lớp cũ nên hai ô tương ứng trống.
+| Final Macro-F1, head-to-tail | T-DDI | DDINet | MFP-Siamese |
+| --- | ---: | ---: | ---: |
+| OPCM | 0.082172 | 0.003996 | 0.012269 |
+| Task Arithmetic | 0.208722 | 0.202022 | 0.339694 |
+| TIES | 0.231388 | 0.203080 | 0.310899 |
 
-ZIP `our_<backbone>_head_to_tail_seed0_metrics_review.zip` chứa bảng CSV, cấu hình nguồn, quy tắc đã chọn và điểm của từng task. Ghi nhận kết quả cho cả ba backbone, kể cả khi chênh lệch âm. Bảng lịch sử đã được xem để hình thành giả thuyết, nên một seed hoặc split độc lập sẽ cho bằng chứng xác nhận mạnh hơn khi viết báo cáo.
+OPCM thấp trên cả ba backbone. Từ điểm cuối này chưa thể biết mô hình quên lớp cũ, học yếu lớp mới hay gặp lỗi khi ghép head với backbone. Chẳng hạn, expert mới có thể phân loại tốt khi chỉ chọn giữa các lớp của task mình, nhưng thường xuyên thua điểm của lớp cũ khi mở toàn bộ head. [Bảng thực nghiệm](MACRO_F1_METHOD_BACKBONE_COMPARISON.md)
+
+OPCM trong repo tính SVD trên độ lệch trọng số của model đã merge so với khởi tạo chung. Nó biểu diễn độ lệch của expert mới trong hệ trục đó, triệt đường chéo và khối trội, ghép trở lại rồi điều chỉnh độ lớn. Đảo vai hai model sẽ đưa phần bị lọc sang model cũ. Hai hướng chiếu đều đã được nghiên cứu trong continual model merging, đặc biệt là DOP. [Paper OPCM](https://arxiv.org/abs/2501.09522) · [Paper DOP](https://proceedings.neurips.cc/paper_files/paper/2025/hash/37d9f19150fce07bced2a81fc87d47a6-Abstract-Conference.html)
+
+## Đề xuất
+
+Giả thuyết là có thể tiếp nhận nhiều tín hiệu của expert mới hơn nếu chỉ hạn chế **mức suy giảm trên các hướng trội cũ**. Một cập nhật tăng cường hướng cũ được đi qua. Một cập nhật ngược hướng vẫn có thể đi qua một phần. Đây là cách kết hợp ý tưởng dùng hướng riêng của task và phân biệt dấu xung đột, với giới hạn đặt tương đối theo độ lớn từng hướng. Tính mới so với toàn bộ tài liệu và lợi ích trên DDI đều cần được đánh giá thêm. [Task Singular Vectors](https://arxiv.org/abs/2412.00081) · [TIES-Merging](https://arxiv.org/abs/2306.01708)
+
+1. Trong mỗi fold, train expert của các task từ cùng khởi tạo như OPCM. Model đầu tiên là expert task 0. Sau mỗi task mới, chỉ dùng expert hiện tại và model đã merge trước đó để cập nhật các trọng số backbone. Quá trình merge không cần mẫu cũ hoặc gradient.
+2. Xét một ma trận trọng số. Gọi $W_0$ là khởi tạo chung, $M$ là trọng số đã merge và $E$ là trọng số của expert mới. Thử cập nhật nội suy $D=(E-M)/2$. Lấy tối đa 8 bộ ba hướng riêng có giá trị dương lớn nhất $(u_i,s_i,v_i)$ của $M-W_0$ bằng SVD.
+3. Với từng hướng được chọn, tính $d_i=u_i^T D v_i$. Nếu $d_i < -0.1s_i$, nâng hệ số đó lên $-0.1s_i$. Ghép tất cả các thành phần bằng công thức
+
+$$
+M' = M + D + \sum_i \max(0,-0.1s_i-d_i)u_i v_i^T.
+$$
+
+4. Các vector tham số backbone một chiều dùng cùng nội suy. Với ma trận có độ lệch cũ bằng 0, tổng hiệu chỉnh rỗng. Giữ policy head 178 lớp của merging: mỗi expert sở hữu các hàng của task mình, chỉ mở các lớp đã thấy. Với BatchNorm, dùng cách gộp thống kê hiện tại của repo. Các giá trị 8, 0.1 và 1/2 là cấu hình thử đầu tiên, chưa được chọn từ kết quả test.
+
+Do các ma trận $u_i v_i^T$ trực chuẩn theo tích Frobenius, hệ số của $M'-W_0$ trên mỗi hướng được chọn bằng $s_i+\max(d_i,-0.1s_i)\geq 0.9s_i$. Đây là giới hạn **cho một bước merge, trên các hướng đã chọn**. Hệ trục có thể đổi qua task, và Macro-F1 lớp cũ vẫn có thể giảm.
+
+## Thí nghiệm quyết định
+
+Ưu tiên DDINet head-to-tail để chẩn đoán vì OPCM có điểm thấp nhất ở backbone này. Dùng chung checkpoint expert, từng fold, head ownership, BatchNorm và cùng các mẫu khi so sánh. Tại từng task, chấm trên validation cả lớp cũ lẫn lớp mới với head mở cho mọi lớp đã thấy. Tính F1 từng lớp trên toàn bộ tập trước khi lấy trung bình riêng cho hai nhóm. Ở task 0, chỉ có nhóm mới.
+
+| So sánh | Câu hỏi |
+| --- | --- |
+| Model trước và sau merge, trên cùng các mẫu lớp cũ | Khả năng nhận diện lớp cũ giảm ở bước nào? |
+| Expert mới và model sau merge, cùng mask chỉ mở task mới | Merge có làm mất khả năng phân biệt bên trong task mới? |
+| Model sau merge, mask task mới và mask toàn bộ lớp đã thấy, trên cùng các mẫu mới | Lớp cũ có lấn át lớp mới khi cạnh tranh trong fixed head? |
+| OPCM, nội suy đơn thuần và nội suy kèm phép chiếu đề xuất | Phần cải thiện đến từ đổi cách ghép hay thực sự đến từ phép chiếu? |
+
+Ghi thêm tỷ lệ hướng bị chặn theo layer. Nếu tỷ lệ bằng 0 ở mọi layer thì OUR và phép nội suy cho cùng trọng số. Chốt thiết kế bằng validation, sau đó báo Full test Macro-F1 tại task 7 cho cả ba backbone. ER có thể giữ làm mốc tham khảo cho nhóm phương pháp dùng replay.
