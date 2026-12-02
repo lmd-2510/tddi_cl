@@ -30,6 +30,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import pickle
 import sys
 import zipfile
 
@@ -78,7 +79,14 @@ def _log(message: str) -> None:
 
 
 def _load_state(path: Path) -> dict[str, torch.Tensor]:
-    return torch.load(path, map_location="cpu", weights_only=True)["model_state"]
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)["model_state"]
+    except pickle.UnpicklingError:
+        # Experts written by merging_resume.ResumableExpertTrainer also carry
+        # Python/NumPy RNG state, which weights_only refuses.  These files are
+        # produced by this repository's own pipeline inside the run being
+        # diagnosed, so a full load is acceptable here.
+        return torch.load(path, map_location="cpu", weights_only=False)["model_state"]
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
