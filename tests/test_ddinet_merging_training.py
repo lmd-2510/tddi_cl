@@ -62,17 +62,66 @@ def _check_head_study(out, arms):
     shutil.rmtree(root)
 
 
-def _check_diagnostics(root, *, arms, geometry, keep_logits=False):
+def check_features(out, arms, layout):
+    """Kept final-model features: train/validation/test per member, logits reproduced from them."""
+    import pandas as pd
+
+    meta = json.loads((out / "features" / "meta.json").read_text())
+    assert meta["kind"] == "ddi_cil_features_v1" and meta["layout"] == layout and set(meta["arms"]) == set(arms)
+    assert len(meta["files"]) == 9 * len(arms) and len(meta["task_of_class"]) == 178
+    for arm in arms:
+        validation_ids, train_ids, test_ids = [], [], None
+        for member in range(3):
+            loaded = {}
+            for split in ("train", "validation", "test"):
+                with np.load(out / "features" / arm / f"member_{member}_{split}.npz") as kept:
+                    loaded[split] = {key: kept[key] for key in kept.files}
+                values = loaded[split]
+                assert values["features"].dtype == np.float16 and values["features"].shape[0] == len(values["labels"])
+                assert values["head_weight"].shape == (178, values["features"].shape[1])
+                assert len(values["class_ids"]) == len(values["head_bias"]) == 178
+                assert np.isin(values["labels"], values["class_ids"]).all()
+            # The member's train folds and its validation fold are disjoint.
+            assert not set(loaded["train"]["sample_ids"].tolist()) & set(loaded["validation"]["sample_ids"].tolist())
+            validation_ids.extend(loaded["validation"]["sample_ids"].tolist())
+            train_ids.append(len(loaded["train"]["labels"]))
+            ids = loaded["test"]["sample_ids"]
+            test_ids = ids if test_ids is None else test_ids
+            assert np.array_equal(test_ids, ids)
+        assert len(validation_ids) == len(set(validation_ids))
+        assert min(train_ids) > len(validation_ids) / 3          # two train folds per member
+    checks = pd.read_csv(out / "consistency_check.csv")
+    features = checks[checks.check.str.startswith("features_")]
+    assert features.ok.astype(bool).all()
+    assert (features.check == "features_vs_forward_logits").sum() == 9 * len(arms)
+    saved = "features_vs_saved_logits" if layout == "cl" else "features_vs_saved_probabilities"
+    assert (features.check == saved).sum() == (6 if layout == "cl" else 3) * len(arms)
+    # Stage 2c on the real store: the learned head on the kept features reproduces the run.
+    from src.eval import ncm_study
+    ncm_study.main([str(out), "--name", "run", "--device", "cpu"])
+    selected = pd.read_csv(out / "ncm_selected.csv")
+    assert len(selected) == 5 * len(arms)
+    consistency = pd.read_csv(out / "ncm_consistency.csv")
+    assert consistency.packaged_cil.notna().all() and len(consistency) == 2 * len(arms)
+    assert (consistency.abs_difference <= ncm_study.FAIL_TOLERANCE).all()
+
+
+def _check_diagnostics(root, *, arms, geometry, keep_logits=False, keep_features=False):
     """Run the post-hoc diagnostics on a finished output root and sanity-check them."""
     import pandas as pd
     from src.eval import diagnose_run
 
-    archive = diagnose_run.main([str(root), "--device", "cpu", *(["--keep-logits"] if keep_logits else [])])
+    archive = diagnose_run.main([str(root), "--device", "cpu", *(["--keep-logits"] if keep_logits else []),
+                                 *(["--keep-features"] if keep_features else [])])
     out = root / "diagnostics"
     if keep_logits:
         check_head_logits(out, arms)
     else:
         assert not (out / "head_logits").exists()
+    if keep_features:
+        check_features(out, arms, "merging")
+    else:
+        assert not (out / "features").exists()
     with ZipFile(archive) as zipped:
         assert set(zipped.namelist()) == {
             "cil_til_balanced.csv", "old_new_f1.csv", "task_confusion.csv", "merging_ladder.csv",
@@ -351,7 +400,7 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
     if not ddinet:
         return
     _check_diagnostics(root, arms={method}, geometry=method in {"task_arithmetic", "ties"} or cli_task0,
-                       keep_logits=cli_task0)
+                       keep_logits=cli_task0, keep_features=cli_task0)
     config_path = root / "member_2/run_config.json"
     config["model"]["hidden_dims"][-1] = 256
     config_path.write_text(json.dumps(config))

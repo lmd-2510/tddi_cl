@@ -7,12 +7,16 @@ CIL Macro-F1 with the table, then delete the run's work directory.  A run
 whose CIL deviates more than ``TOLERANCE`` from its table value stops the
 batch and keeps its output for inspection.
 
-Two waves (``--wave``): ``wave1`` (five runs, measurement only) and
+Three waves (``--wave``): ``wave1`` (five runs, measurement only),
 ``head_logits`` (ER, OPCM task-0 base, MagMax task-0 base, also keeping the
-final task's logits under ``results/<run>/head_logits/`` for head studies).
+final task's logits under ``results/<run>/head_logits/`` for head studies) and
+``features`` (the same three runs, keeping the final model's penultimate
+features of train/validation/test under ``results/<run>/features/`` and
+running the prototype (NCM) / linear-probe study of ``src.eval.ncm_study`` on
+them right after diagnosis; its tables go into the review ZIP).
 
 Driven by ``scripts/run_diagnostic_batch.sh`` (check/start/resume/status/follow/stop);
-``CIL_DIAGNOSTIC_WAVE`` selects the wave there (default head_logits).
+``CIL_DIAGNOSTIC_WAVE`` selects the wave there (default features).
 """
 from __future__ import annotations
 
@@ -69,6 +73,8 @@ class Wave:
     name: str
     runs: tuple[Run, ...]
     keep_logits: bool
+    keep_features: bool = False
+    ncm: bool = False
 
 
 # wave1: the five-run measurement (no logits kept).  head_logits: the three
@@ -77,6 +83,8 @@ class Wave:
 WAVES = {
     "wave1": Wave("wave1", RUNS, keep_logits=False),
     "head_logits": Wave("head_logits", (RUNS[0], RUNS[3], RUNS[4]), keep_logits=True),
+    # Stage 2c: same three runs, final-model features for the NCM / linear-probe study.
+    "features": Wave("features", (RUNS[0], RUNS[3], RUNS[4]), keep_logits=False, keep_features=True, ncm=True),
 }
 
 
@@ -86,6 +94,7 @@ def default_root(wave: str) -> Path:
 
 DEFAULT_ROOT = default_root("wave1")
 HEAD_LOGITS_DIR = "head_logits"
+FEATURES_DIR = "features"
 DIAGNOSTIC_FILES = (
     "cil_til_balanced.csv", "old_new_f1.csv", "task_confusion.csv", "merging_ladder.csv",
     "task_head_norms.csv", "task_vector_geometry.csv", "consistency_check.csv", "SUMMARY.md",
@@ -217,7 +226,22 @@ def final_cil(run: Run, output: Path) -> float:
     return float(summary["final_macro_f1"])
 
 
-def diagnostics_complete(directory: Path, *, keep_logits: bool = False) -> bool:
+def _store_complete(directory: Path) -> bool:
+    meta = directory / "meta.json"
+    if not meta.is_file():
+        return False
+    files = read_json(meta)["files"]
+    return bool(files) and all((directory / name).is_file() for name in files)
+
+
+NCM_FILES = ("ncm_selected.csv", "ncm_task_f1.csv", "ncm_consistency.csv", "NCM_SUMMARY.md")
+
+
+def ncm_complete(directory: Path) -> bool:
+    return all((directory / name).is_file() for name in NCM_FILES)
+
+
+def diagnostics_complete(directory: Path, *, keep_logits: bool = False, keep_features: bool = False) -> bool:
     archive = next(iter(directory.glob("*_diagnostics.zip")), None) if directory.is_dir() else None
     if archive is None or not all((directory / name).is_file() for name in DIAGNOSTIC_FILES):
         return False
@@ -227,13 +251,10 @@ def diagnostics_complete(directory: Path, *, keep_logits: bool = False) -> bool:
                 return False
     except zipfile.BadZipFile:
         return False
-    if keep_logits:
-        meta = directory / HEAD_LOGITS_DIR / "meta.json"
-        if not meta.is_file():
-            return False
-        files = read_json(meta)["files"]
-        if not files or not all((directory / HEAD_LOGITS_DIR / name).is_file() for name in files):
-            return False
+    if keep_logits and not _store_complete(directory / HEAD_LOGITS_DIR):
+        return False
+    if keep_features and not _store_complete(directory / FEATURES_DIR):
+        return False
     return True
 
 
@@ -246,6 +267,10 @@ def _plan(wave: Wave) -> dict:
             "task_file_sha256": file_hash(paths()["task_file"]), "config_sha256": file_hash(paths()["config"])}
     if wave.keep_logits:
         plan["keep_logits"] = True       # wave1's plan stays byte-identical to its saved state
+    if wave.keep_features:
+        plan["keep_features"] = True
+    if wave.ncm:
+        plan["ncm"] = True
     return plan
 
 
@@ -273,13 +298,18 @@ def process_run(root: Path, run: Run, state: dict, *, accept_deviation: set[str]
     record.update(cil_macro_f1=cil, reference=run.reference)
 
     diagnostics = output / "diagnostics"
-    if not diagnostics_complete(diagnostics, keep_logits=wave.keep_logits):
+    if not diagnostics_complete(diagnostics, keep_logits=wave.keep_logits, keep_features=wave.keep_features):
         if diagnostics.exists():
             remove_owned_directory(diagnostics, output)   # interrupted while writing
         print(f"[DIAGNOSE] {run.name}; log={home / 'diagnose.log'}", flush=True)
         _child(root, "_diagnose", run, home / "diagnose.log", wave, execute)
-    if not diagnostics_complete(diagnostics, keep_logits=wave.keep_logits):
+    if not diagnostics_complete(diagnostics, keep_logits=wave.keep_logits, keep_features=wave.keep_features):
         raise RuntimeError(f"Diagnostics for {run.name} are incomplete.")
+    if wave.ncm and not ncm_complete(diagnostics):
+        print(f"[NCM] {run.name}; log={home / 'ncm.log'}", flush=True)
+        _child(root, "_ncm", run, home / "ncm.log", wave, execute)
+        if not ncm_complete(diagnostics):
+            raise RuntimeError(f"NCM study for {run.name} is incomplete.")
     destination = root / "results" / run.name
     if destination.exists():
         remove_owned_directory(destination, root / "results")
@@ -335,9 +365,11 @@ def run_batch(root: Path, *, wave: Wave = WAVES["wave1"], accept_deviation: set[
 def render(root: Path, state: dict, wave: Wave = WAVES["wave1"]) -> Path:
     import pandas as pd
 
-    rows, ladder, heads, shares = [], [], [], []
+    rows, ladder, heads, shares, ncm = [], [], [], [], []
     for run in wave.runs:
         result = root / "results" / run.name
+        if wave.ncm:
+            ncm.append(pd.read_csv(result / "ncm_selected.csv").assign(run=run.name))
         summary = pd.read_csv(result / "cil_til_balanced.csv")
         rows.append(summary[summary.task == 7].assign(run=run.name))
         ladder_file = result / "merging_ladder.csv"
@@ -383,6 +415,9 @@ def render(root: Path, state: dict, wave: Wave = WAVES["wave1"]) -> Path:
     if wave.keep_logits:
         lines += [f"Final-task logits and head statistics are kept on the server in "
                   f"`results/<run>/{HEAD_LOGITS_DIR}/` (not in this ZIP).", ""]
+    if wave.keep_features:
+        lines += [f"Final-model features (train/validation/test) are kept on the server in "
+                  f"`results/<run>/{FEATURES_DIR}/` (not in this ZIP).", ""]
     lines += [
         "## Reproduction check (test CIL vs table)", "",
         table([reproduction], ["run", "reference", "cil_macro_f1", "deviation", "status"]), "",
@@ -398,6 +433,12 @@ def render(root: Path, state: dict, wave: Wave = WAVES["wave1"]) -> Path:
     if ladder:
         lines += ["## Expert ladder (merging runs)", "",
                   table(ladder, ["run", "split", "a_expert_til", "b_merged_til", "c_experts_cil", "d_merged_cil"]), ""]
+    if ncm:
+        lines += ["## Prototype (NCM) / linear-probe study on final-model features", "",
+                  "Same frozen features, different classifier. oracle=True uses every task's train data (not "
+                  "allowed in CIL): feature quality only. Tail = tasks 4-7. Details: results/<run>/NCM_SUMMARY.md.", "",
+                  table(ncm, ["run", "method", "oracle", "params", "validation_cil", "test_cil", "test_til",
+                              "test_tail_f1"]), ""]
     lines.append("Per-run details: results/<run>/SUMMARY.md and CSV files.")
     atomic_text(root / "SUMMARY.md", "\n".join(lines) + "\n")
     archive = root / f"{root.name}_review.zip"
@@ -467,7 +508,7 @@ def status(root: Path, wave: Wave = WAVES["wave1"]) -> None:
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "run", "status", "_train", "_diagnose"))
+    parser.add_argument("action", choices=("check", "run", "status", "_train", "_diagnose", "_ncm"))
     parser.add_argument("--wave", choices=sorted(WAVES), default="wave1")
     parser.add_argument("--root", type=Path, default=None, help="Default: outputs/diagnostic_<wave>_ddinet_...")
     parser.add_argument("--run", choices=[run.name for run in RUNS])
@@ -491,9 +532,13 @@ def main(argv=None) -> None:
         output = root / "work" / run.name / "output"
         if args.action == "_train":
             train_run(run, output)
+        elif args.action == "_ncm":
+            from src.eval import ncm_study
+            ncm_study.main([str(output / "diagnostics"), "--name", run.name, "--device", "cuda"])
         else:
             from src.eval import diagnose_run
-            diagnose_run.main([str(output), "--device", "cuda", *(["--keep-logits"] if wave.keep_logits else [])])
+            diagnose_run.main([str(output), "--device", "cuda", *(["--keep-logits"] if wave.keep_logits else []),
+                               *(["--keep-features"] if wave.keep_features else [])])
 
 
 if __name__ == "__main__":

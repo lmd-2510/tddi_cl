@@ -2,11 +2,17 @@
 
 Usage (on the training machine, from the repository root)::
 
-    python -m src.eval.diagnose_run <output_root> [--device auto] [--out DIR] [--keep-logits]
+    python -m src.eval.diagnose_run <output_root> [--device auto] [--out DIR] [--keep-logits] [--keep-features]
 
 ``--keep-logits`` also writes the final task's logits (float16), head-row
 norms/biases and train-fold class counts to ``<out>/head_logits/`` for
 post-hoc head studies; they are not part of the diagnostics ZIP.
+
+``--keep-features`` writes the final model's penultimate features (the input
+of the fixed head, float16) of every member's train folds, validation fold and
+the test set, with the 178 head rows, to ``<out>/features/`` for prototype
+(NCM) and linear-probe studies.  Logits rebuilt from the kept features must
+match the run's own saved outputs, otherwise the export fails.
 
 Supported layouts:
 
@@ -70,6 +76,9 @@ MEMBERS = (0, 1, 2)
 TASKS = tuple(range(8))
 FINAL_TASK = TASKS[-1]
 HEAD_LOGITS_DIR = "head_logits"
+FEATURES_DIR = "features"
+FEATURE_SPLITS = ("train", "validation", "test")
+FEATURE_LOGIT_TOLERANCE = 1e-3
 SPLITS = ("validation", "test")
 PATH_ARGUMENTS = (
     "train", "validation", "test", "feature_cols", "task_file", "outdir", "fold_assignments",
@@ -320,17 +329,25 @@ class MemberEnv:
 
 
 def prepare_member(config: dict, device: str) -> MemberEnv:
-    """Rebuild one merging member's data context and model exactly as training did."""
+    """Rebuild one member's data context and model exactly as training did.
+
+    Merging runs (DDINet/MFP) and, for feature export, frozen-fold CL runs
+    (whose run_config keeps the hashes under ``resolved``).
+    """
 
     args = _arguments(config)
+    cl = "resolved" in config
+    if cl:
+        config = {**config, "task_file_sha256": config["resolved"]["task_file_sha256"],
+                  "preprocessing_sha256": config["resolved"]["preprocessing_sha256"]}
     ddinet = args.variant == "ddinet_multiclass_cil"
     mfp = args.variant == "mfp_siamese_member"
-    if not (ddinet or mfp):
+    if not (ddinet or mfp or cl):
         raise ValueError(f"Merging diagnostics support DDINet and MFP-Siamese, got {args.variant}.")
     if mfp:
         args._merging_fingerprint_cache = load_morgan_fingerprint_cache(
             args.mfp_fingerprint_cache, expected_config=MorganFingerprintConfig(n_bits=2048, consumer="mfp_siamese"))
-    else:
+    elif ddinet:
         args._merging_fingerprint_cache = load_ddinet_fingerprint_cache(
             args.ddinet_fingerprint_cache, expected_config=DDINetFingerprintConfig())
     if fold_file_sha256(args.task_file) != config["task_file_sha256"]:
@@ -347,11 +364,12 @@ def prepare_member(config: dict, device: str) -> MemberEnv:
         member_id=args.member_id, validation_fold=args.member_id, policy=args.preprocessing_policy,
         experiment_seed=args.seed, expected_sha256=config["preprocessing_sha256"],
     )
+    # Same builder and arguments as fold_training (CL) / model_merging_training.
     model = engine.expand_model_for_seen_classes(
         None, None, global_map, variant=args.variant,
-        input_dim=MFP_SIAMESE_PAIR_DIM if mfp else DDINET_PAIR_INPUT_DIM,
+        input_dim=MFP_SIAMESE_PAIR_DIM if mfp else DDINET_PAIR_INPUT_DIM if ddinet else len(columns),
         dropout=args.dropout, activation=args.activation, norm=args.norm,
-        method=args.method if ddinet else None, active_class_indices=list(range(len(global_map))),
+        method=args.method if (ddinet or cl) else None, active_class_indices=list(range(len(global_map))),
     ).to(device)
     scope = inspect_neural_merge_scope(model)
     return MemberEnv(
@@ -651,11 +669,112 @@ def run_cl(layout: Layout, results: Results, store: HeadLogitStore) -> None:
     store.finish([arm])
 
 
+# --------------------------------------------------------------------------- feature export
+
+
+def forward_features(env: MemberEnv, state: dict[str, torch.Tensor], values: np.ndarray, device: str):
+    """Penultimate features (the fixed head's input) and raw logits [N, all classes]."""
+
+    env.model.load_state_dict(state, strict=True)
+    env.model.eval()
+    captured = []
+    hook = env.model.classifier_head.register_forward_pre_hook(lambda _, inputs: captured.append(inputs[0]))
+    loader = DataLoader(engine.build_tensor_dataset(values, np.zeros(len(values), dtype=np.int64)),
+                        batch_size=env.batch_size, shuffle=False, drop_last=False)
+    features, logits = [], []
+    try:
+        with torch.no_grad():
+            for batch, _ in loader:
+                captured.clear()
+                logits.append(env.model(batch.to(device)).float().cpu().numpy())
+                if len(captured) != 1:
+                    raise RuntimeError("The fixed head must be called exactly once per forward pass.")
+                features.append(captured[0].float().cpu().numpy())
+    finally:
+        hook.remove()
+    return np.concatenate(features), np.concatenate(logits)
+
+
+def _reference_logits(layout: Layout, member_root: Path, split: str):
+    """The run's own saved final-task output: (kind, sample ids, values) or None."""
+
+    if layout.kind == "cl" and split in SPLITS:
+        artifact = load_member_prediction_artifact(
+            member_root / "member_predictions" / f"task_{FINAL_TASK}" / f"{split}.npz")
+        return "logits", np.asarray(artifact.sample_ids), np.asarray(artifact.logits, dtype=np.float64)
+    path = member_root / "merged" / f"task_{FINAL_TASK}" / "test_predictions.npz"
+    if layout.kind == "merging" and split == "test" and path.is_file():
+        with np.load(path, allow_pickle=False) as saved:
+            return ("probabilities", np.asarray(saved["sample_id"]),
+                    np.asarray(saved["probabilities"], dtype=np.float64))
+    return None
+
+
+def export_features(layout: Layout, device: str, directory: Path, results: Results) -> None:
+    """Write final-model features of train/validation/test for every member (float16)."""
+
+    files, task_of_class, dims = [], None, set()
+    for arm in layout.arms:
+        for member, member_root in enumerate(arm.member_roots):
+            env = prepare_member(_read_json(member_root / "run_config.json"), device)
+            task_of_class = env.task_of_class
+            rows, class_ids = _seen(env, FINAL_TASK)
+            state = _load_state(_cl_best_model(member_root, FINAL_TASK) if layout.kind == "cl"
+                                else member_root / "merged" / f"task_{FINAL_TASK}" / "model.pt")
+            weight = state[env.head_weight_key].float().numpy()[rows]
+            bias = (state[env.head_bias_key].float().numpy()[rows] if env.head_bias_key in state
+                    else np.zeros(len(rows), dtype=np.float32))
+            for split in FEATURE_SPLITS:
+                _log(f"features: {arm.name} member {member} {split}")
+                values, labels, ids = load_arrays(env, split)
+                keep = np.isin(labels, class_ids)
+                features, logits = forward_features(env, state, values[keep], device)
+                labels, ids, logits = labels[keep], ids[keep], logits[:, rows]
+                del values
+                rebuilt = features.astype(np.float64) @ weight.T.astype(np.float64) + bias
+                results.check("features_vs_forward_logits", arm.name, member, FINAL_TASK, split,
+                              float(np.abs(rebuilt - logits).max()), FEATURE_LOGIT_TOLERANCE)
+                reference = _reference_logits(layout, member_root, split)
+                if reference is not None:
+                    kind, reference_ids, saved = reference
+                    position = {sample: index for index, sample in enumerate(ids.tolist())}
+                    if len(reference_ids) != len(ids) or any(s not in position for s in reference_ids.tolist()):
+                        raise ValueError(f"{arm.name} member {member} {split}: exported samples differ from the run.")
+                    order = np.asarray([position[s] for s in reference_ids.tolist()])
+                    mine = logits[order] if kind == "logits" else _softmax(logits[order])
+                    tolerance = FEATURE_LOGIT_TOLERANCE if kind == "logits" else PROBABILITY_TOLERANCE
+                    results.check(f"features_vs_saved_{kind}", arm.name, member, FINAL_TASK, split,
+                                  float(np.abs(mine - saved).max()), tolerance)
+                failed = [row for row in results.consistency
+                          if row["check"].startswith("features_") and not row["ok"]]
+                if failed:
+                    raise ValueError(f"Feature export does not reproduce the run's outputs: {failed[-1]}")
+                path = directory / arm.name / f"member_{member}_{split}.npz"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(
+                    path, features=features.astype(np.float16), labels=labels.astype(np.int64),
+                    sample_ids=ids.astype(np.str_), class_ids=class_ids,
+                    head_weight=weight.astype(np.float32), head_bias=bias.astype(np.float32))
+                files.append(path.relative_to(directory).as_posix())
+                dims.add(int(features.shape[1]))
+    (directory / "meta.json").write_text(json.dumps({
+        "kind": "ddi_cil_features_v1", "layout": layout.kind, "task": FINAL_TASK,
+        "arms": [arm.name for arm in layout.arms], "members": list(MEMBERS), "splits": list(FEATURE_SPLITS),
+        "feature_dim": sorted(dims), "features_dtype": "float16", "files": sorted(files),
+        "task_of_class": {str(raw): task for raw, task in sorted(task_of_class.items())},
+        "note": ("Final model of each member. train = the member's own train folds, all 178 classes (an oracle "
+                 "for CIL: earlier tasks' data is not available at task 7); validation = its held-out fold; "
+                 "test is shared by the three members."),
+    }, indent=2) + "\n", encoding="utf-8")
+
+
 # --------------------------------------------------------------------------- driver
 
 
-def run(root: Path, out: Path, device: str, *, keep_logits: bool = False) -> Path:
+def run(root: Path, out: Path, device: str, *, keep_logits: bool = False, keep_features: bool = False) -> Path:
     layout = detect_layout(root)
+    if keep_features and layout.kind == "paired":
+        raise ValueError("--keep-features supports CL and merging output roots.")
     if out.exists():
         raise FileExistsError(f"Diagnostics output already exists; never overwrite: {out}")
     out.mkdir(parents=True)
@@ -666,6 +785,8 @@ def run(root: Path, out: Path, device: str, *, keep_logits: bool = False) -> Pat
         run_cl(layout, results, store)
     else:
         run_merging(layout, engine.resolve_device(device), results, store)
+    if keep_features:
+        export_features(layout, engine.resolve_device(device), out / FEATURES_DIR, results)
     frames = {
         "cil_til_balanced.csv": pd.DataFrame(results.summary),
         "old_new_f1.csv": pd.DataFrame(results.old_new),
@@ -764,9 +885,12 @@ def main(argv: list[str] | None = None) -> Path:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--keep-logits", action="store_true",
                         help=f"Also write final-task logits and head statistics to <out>/{HEAD_LOGITS_DIR}/.")
+    parser.add_argument("--keep-features", action="store_true",
+                        help=f"Also write final-model penultimate features to <out>/{FEATURES_DIR}/.")
     args = parser.parse_args(argv)
     root = args.root.resolve()
-    return run(root, args.out or root / "diagnostics", args.device, keep_logits=args.keep_logits)
+    return run(root, args.out or root / "diagnostics", args.device, keep_logits=args.keep_logits,
+               keep_features=args.keep_features)
 
 
 if __name__ == "__main__":

@@ -53,6 +53,14 @@ class FakeChildren:
         if (action, name) in self.fail:
             self.fail.discard((action, name))
             raise RuntimeError(f"Run exited with code 1; inspect {log}")
+        if action == "_ncm":
+            diagnostics = output / "diagnostics"
+            pd.DataFrame([{"method": "learned_head", "oracle": False, "params": "{}", "validation_cil": 0.2,
+                           "test_cil": 0.2, "test_til": 0.8, "test_tail_f1": 0.0}]).to_csv(
+                diagnostics / "ncm_selected.csv", index=False)
+            for name in ("ncm_task_f1.csv", "ncm_consistency.csv", "NCM_SUMMARY.md"):
+                (diagnostics / name).write_text("x")
+            return
         if action == "_train":
             score = self.scores.get(name, run.reference if run.reference is not None else 0.21)
             if run.kind == "cl":
@@ -78,6 +86,16 @@ class FakeChildren:
                                             logits=np.zeros((2, 3), dtype=np.float16))
                         files.append(f"{run.name}/member_{member}_{split}.npz")
                 (logits / "meta.json").write_text(json.dumps({"files": files}))
+            if batch.WAVES[wave].keep_features:
+                kept = output / "diagnostics" / "features"
+                (kept / run.name).mkdir(parents=True)
+                files = []
+                for member in range(3):
+                    for split in ("train", "validation", "test"):
+                        np.savez_compressed(kept / run.name / f"member_{member}_{split}.npz",
+                                            features=np.zeros((2, 4), dtype=np.float16))
+                        files.append(f"{run.name}/member_{member}_{split}.npz")
+                (kept / "meta.json").write_text(json.dumps({"files": files}))
 
 
 def test_runs_in_order_keeps_results_and_deletes_work(tmp_path):
@@ -152,6 +170,45 @@ def test_head_logits_wave_keeps_logits_on_disk_but_not_in_the_zip(tmp_path):
     assert not batch.diagnostics_complete(tmp_path / "results" / "er" / "missing", keep_logits=True)
     with pytest.raises(ValueError, match="different batch plan"):
         batch.run_batch(tmp_path, wave=batch.WAVES["wave1"], execute=children)
+
+
+def test_features_wave_keeps_features_and_passes_the_flag(tmp_path):
+    children = FakeChildren()
+    wave = batch.WAVES["features"]
+    archive = batch.run_batch(tmp_path, wave=wave, execute=children)
+    assert [name for action, name in children.calls if action == "_train"] == ["er", "opcm_task0", "magmax_task0"]
+    for run in wave.runs:
+        kept = tmp_path / "results" / run.name / "features"
+        assert (kept / "meta.json").is_file() and len(list(kept.glob("*/*.npz"))) == 9
+        assert not (tmp_path / "results" / run.name / "head_logits").exists()
+    with zipfile.ZipFile(archive) as zipped:
+        assert not any(name.endswith(".npz") for name in zipped.namelist())
+    summary = (tmp_path / "SUMMARY.md").read_text()
+    assert "Final-model features" in summary and "Prototype (NCM)" in summary
+    assert [name for action, name in children.calls if action == "_ncm"] == ["er", "opcm_task0", "magmax_task0"]
+    with zipfile.ZipFile(archive) as zipped:
+        assert "results/er/ncm_selected.csv" in zipped.namelist() and "results/er/NCM_SUMMARY.md" in zipped.namelist()
+    # Diagnostics are complete for this wave only with every kept feature file present.
+    result = tmp_path / "results" / "er"
+    assert batch.diagnostics_complete(result, keep_features=True)
+    next(result.glob("features/*/member_0_train.npz")).unlink()
+    assert not batch.diagnostics_complete(result, keep_features=True)
+    assert batch.diagnostics_complete(result, keep_features=False)
+    assert batch._plan(wave)["keep_features"] is True and batch._plan(wave)["ncm"] is True
+    assert "keep_logits" not in batch._plan(wave)
+    # The saved head_logits plan is unchanged by the new wave.
+    assert "keep_features" not in batch._plan(batch.WAVES["head_logits"])
+
+
+def test_failed_ncm_resumes_without_retraining_or_rediagnosing(tmp_path):
+    children = FakeChildren(fail={("_ncm", "opcm_task0")})
+    wave = batch.WAVES["features"]
+    with pytest.raises(RuntimeError):
+        batch.run_batch(tmp_path, wave=wave, execute=children)
+    batch.run_batch(tmp_path, wave=wave, execute=children)
+    assert children.calls.count(("_train", "opcm_task0")) == 1
+    assert children.calls.count(("_diagnose", "opcm_task0")) == 1
+    assert children.calls.count(("_ncm", "opcm_task0")) == 2
 
 
 def test_wave1_plan_is_unchanged_for_saved_progress():

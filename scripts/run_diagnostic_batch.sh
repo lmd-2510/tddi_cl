@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Head-diagnostic batches on DDINet head-to-tail.
-#   CIL_DIAGNOSTIC_WAVE=head_logits (default): ER -> OPCM(task0) -> MagMax(task0), keeping final-task logits
+#   CIL_DIAGNOSTIC_WAVE=features (default)   : ER -> OPCM(task0) -> MagMax(task0), keeping final-model features
+#   CIL_DIAGNOSTIC_WAVE=head_logits          : ER -> OPCM(task0) -> MagMax(task0), keeping final-task logits
 #   CIL_DIAGNOSTIC_WAVE=wave1                : ER -> EWC -> TA -> OPCM(task0) -> MagMax(task0), no logits
 # Each run: train -> diagnose (validation + test) -> keep small results -> delete its work directory.
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${CIL_PYTHON:-$PROJECT_ROOT/.venv/bin/python}"
-WAVE="${CIL_DIAGNOSTIC_WAVE:-head_logits}"
-case "$WAVE" in wave1|head_logits) ;; *) echo "[STOP] Unknown CIL_DIAGNOSTIC_WAVE=$WAVE" >&2; exit 2 ;; esac
+WAVE="${CIL_DIAGNOSTIC_WAVE:-features}"
+case "$WAVE" in wave1|head_logits|features) ;; *) echo "[STOP] Unknown CIL_DIAGNOSTIC_WAVE=$WAVE" >&2; exit 2 ;; esac
 BATCH_ROOT="$PROJECT_ROOT/outputs/diagnostic_${WAVE}_ddinet_head_to_tail_seed0"
 SCRIPT_PATH="$PROJECT_ROOT/scripts/run_diagnostic_batch.sh"
 ENTRY="$PROJECT_ROOT/src/training/diagnostic_batch.py"
