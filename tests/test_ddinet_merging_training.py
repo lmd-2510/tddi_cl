@@ -41,6 +41,25 @@ def check_head_logits(out, arms):
                     else:
                         validation_ids.extend(kept["sample_ids"].tolist())
         assert len(validation_ids) == len(set(validation_ids))                 # disjoint folds
+    _check_head_study(out, arms)
+
+
+def _check_head_study(out, arms):
+    """Stage 2 reads the real store; its baseline reproduces the packaged final-task CIL."""
+    import shutil
+    import pandas as pd
+    from src.eval import head_study
+
+    root = out.parent / "head_study_root"
+    shutil.copytree(out, root / "results" / "run")
+    head_study.main([str(root)])
+    selected = pd.read_csv(root / "head_study" / "selected.csv")
+    expected = {"run"} if len(arms) == 1 else {f"run/{arm}" for arm in arms}
+    assert set(selected.run) == expected and len(selected) == len(expected) * len(head_study.METHODS)
+    consistency = pd.read_csv(root / "head_study" / "consistency.csv")
+    assert consistency.packaged_cil.notna().all() and len(consistency) == 2 * len(expected)
+    assert (consistency.abs_difference <= head_study.FAIL_TOLERANCE).all()
+    shutil.rmtree(root)
 
 
 def _check_diagnostics(root, *, arms, geometry, keep_logits=False):
