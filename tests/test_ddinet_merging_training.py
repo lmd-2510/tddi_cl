@@ -20,13 +20,40 @@ from src.training.model_merging_ensemble import build_ensemble
 from src.training.replay_checkpoint import fold_state_digest
 
 
-def _check_diagnostics(root, *, arms, geometry):
+def check_head_logits(out, arms):
+    """Kept final-task logits: one file per arm/member/split with consistent contents."""
+    meta = json.loads((out / "head_logits" / "meta.json").read_text())
+    assert meta["task"] == 7 and set(meta["arms"]) == set(arms)
+    assert len(meta["files"]) == 6 * len(arms)
+    for arm in arms:
+        test_ids = None
+        validation_ids = []
+        for member in range(3):
+            for split in ("validation", "test"):
+                with np.load(out / "head_logits" / arm / f"member_{member}_{split}.npz") as kept:
+                    assert kept["logits"].dtype == np.float16
+                    assert kept["logits"].shape == (len(kept["labels"]), 178) == (len(kept["sample_ids"]), 178)
+                    assert len(kept["class_ids"]) == len(kept["head_row_norm"]) == len(kept["head_bias"]) == 178
+                    assert np.isfinite(kept["head_row_norm"]).all() and kept["train_class_count"].sum() > 0
+                    if split == "test":
+                        test_ids = kept["sample_ids"] if test_ids is None else test_ids
+                        assert np.array_equal(test_ids, kept["sample_ids"])     # shared test set
+                    else:
+                        validation_ids.extend(kept["sample_ids"].tolist())
+        assert len(validation_ids) == len(set(validation_ids))                 # disjoint folds
+
+
+def _check_diagnostics(root, *, arms, geometry, keep_logits=False):
     """Run the post-hoc diagnostics on a finished output root and sanity-check them."""
     import pandas as pd
     from src.eval import diagnose_run
 
-    archive = diagnose_run.main([str(root), "--device", "cpu"])
+    archive = diagnose_run.main([str(root), "--device", "cpu", *(["--keep-logits"] if keep_logits else [])])
     out = root / "diagnostics"
+    if keep_logits:
+        check_head_logits(out, arms)
+    else:
+        assert not (out / "head_logits").exists()
     with ZipFile(archive) as zipped:
         assert set(zipped.namelist()) == {
             "cil_til_balanced.csv", "old_new_f1.csv", "task_confusion.csv", "merging_ladder.csv",
@@ -304,7 +331,8 @@ def test_merging_eight_tasks_three_members_and_review(data, monkeypatch, tiny, m
 
     if not ddinet:
         return
-    _check_diagnostics(root, arms={method}, geometry=method in {"task_arithmetic", "ties"} or cli_task0)
+    _check_diagnostics(root, arms={method}, geometry=method in {"task_arithmetic", "ties"} or cli_task0,
+                       keep_logits=cli_task0)
     config_path = root / "member_2/run_config.json"
     config["model"]["hidden_dims"][-1] = 256
     config_path.write_text(json.dumps(config))

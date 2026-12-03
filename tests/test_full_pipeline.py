@@ -82,8 +82,11 @@ def _check_cl_diagnostics(root):
     import pandas as pd
     from src.eval import diagnose_run
 
-    diagnose_run.main([str(root), "--device", "cpu"])
+    from tests.test_ddinet_merging_training import check_head_logits
+
+    diagnose_run.main([str(root), "--device", "cpu", "--keep-logits"])
     out = root / "diagnostics"
+    check_head_logits(out, ["class_balanced_fixed_budget_replay"])
     summary = pd.read_csv(out / "cil_til_balanced.csv")
     assert set(summary.split) == {"validation", "test"} and sorted(summary.task.unique()) == list(range(8))
     assert summary.balanced_macro_f1.notna().all()

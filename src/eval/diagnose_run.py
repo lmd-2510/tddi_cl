@@ -2,7 +2,11 @@
 
 Usage (on the training machine, from the repository root)::
 
-    python -m src.eval.diagnose_run <output_root> [--device auto] [--out DIR]
+    python -m src.eval.diagnose_run <output_root> [--device auto] [--out DIR] [--keep-logits]
+
+``--keep-logits`` also writes the final task's logits (float16), head-row
+norms/biases and train-fold class counts to ``<out>/head_logits/`` for
+post-hoc head studies; they are not part of the diagnostics ZIP.
 
 Supported layouts:
 
@@ -64,6 +68,8 @@ from src.training.fold_training import validate_fold_task_spec
 
 MEMBERS = (0, 1, 2)
 TASKS = tuple(range(8))
+FINAL_TASK = TASKS[-1]
+HEAD_LOGITS_DIR = "head_logits"
 SPLITS = ("validation", "test")
 PATH_ARGUMENTS = (
     "train", "validation", "test", "feature_cols", "task_file", "outdir", "fold_assignments",
@@ -199,6 +205,63 @@ class Results:
     def check(self, check, arm, member, task, split, difference, tolerance):
         self.consistency.append({"check": check, "split": split, "arm": arm, "member": member, "task": task,
                                  "max_abs_difference": difference, "ok": difference <= tolerance})
+
+
+class HeadLogitStore:
+    """Keep final-task logits and head statistics for post-hoc head studies.
+
+    One compressed file per (arm, member, split) under ``head_logits/<arm>/``:
+    float16 logits over the seen classes, labels, sample ids, class ids, the
+    L2 norm and bias of every head row, and the member's train-fold class
+    counts (for logit adjustment).  Test files share samples across members
+    (combine by averaging probabilities); validation files hold each member's
+    own fold (combine by concatenation).
+    """
+
+    def __init__(self, directory: Path | None, layout: str):
+        self.directory = directory
+        self.layout = layout
+        self.task_of_class: dict[int, int] = {}
+        self.files: list[str] = []
+
+    @property
+    def enabled(self) -> bool:
+        return self.directory is not None
+
+    def save(self, arm, member, split, *, logits, labels, sample_ids, class_ids, norms, biases, counts):
+        if not self.enabled:
+            return
+        path = self.directory / arm / f"member_{member}_{split}.npz"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            path, logits=np.asarray(logits, dtype=np.float16), labels=np.asarray(labels, dtype=np.int64),
+            sample_ids=np.asarray(sample_ids).astype(np.str_), class_ids=np.asarray(class_ids, dtype=np.int64),
+            head_row_norm=np.asarray(norms, dtype=np.float64), head_bias=np.asarray(biases, dtype=np.float64),
+            train_class_count=np.asarray(counts, dtype=np.int64),
+        )
+        self.files.append(path.relative_to(self.directory).as_posix())
+
+    def finish(self, arms):
+        if not self.enabled:
+            return
+        (self.directory / "meta.json").write_text(json.dumps({
+            "kind": "ddi_cil_head_logits_v1", "layout": self.layout, "task": FINAL_TASK, "arms": list(arms),
+            "members": list(MEMBERS), "files": sorted(self.files),
+            "task_of_class": {str(raw): task for raw, task in sorted(self.task_of_class.items())},
+            "combine": {"test": "mean_of_member_probabilities", "validation": "concatenate_out_of_fold"},
+            "logits_dtype": "float16",
+        }, indent=2) + "\n", encoding="utf-8")
+
+
+def _train_class_counts(context, member: int, class_ids: np.ndarray) -> np.ndarray:
+    """Label counts of the member's train folds (no descriptor columns read)."""
+
+    from src.data.ddi_dataset import load_development_fold_identity
+
+    labels, _ = load_development_fold_identity(context, role="train", member_id=member, validation_fold=member)
+    values, counts = np.unique(np.asarray(labels, dtype=np.int64), return_counts=True)
+    lookup = dict(zip(values.tolist(), counts.tolist()))
+    return np.asarray([lookup.get(int(raw), 0) for raw in class_ids], dtype=np.int64)
 
 
 def _predict(probabilities, labels, class_ids, task_of_class):
@@ -339,7 +402,7 @@ def _expert_classes(env):
     return {t: np.asarray([env.inverse[r] for r in env.rows_by_task[t]], dtype=np.int64) for t in TASKS}
 
 
-def run_merging(layout: Layout, device: str, results: Results) -> None:
+def run_merging(layout: Layout, device: str, results: Results, store: HeadLogitStore) -> None:
     configs = [_read_json(root / "run_config.json") for root in layout.member_roots]
     for member, config in enumerate(configs):
         if int(config["member_id"]) != member:
@@ -347,6 +410,10 @@ def run_merging(layout: Layout, device: str, results: Results) -> None:
     envs = [prepare_member(config, device) for config in configs]
     reference = envs[0]
     task_of_class = reference.task_of_class
+    store.task_of_class = task_of_class
+    final_class_ids = _seen(reference, FINAL_TASK)[1]
+    train_counts = ([_train_class_counts(env.context, member, final_class_ids) for member, env in enumerate(envs)]
+                    if store.enabled else None)
     experts = [{t: _load_state(root / "experts" / f"task_{t}.pt") for t in TASKS} for root in layout.member_roots]
     for member, base_file in enumerate(layout.base_files):
         if base_file is not None:
@@ -393,6 +460,10 @@ def run_merging(layout: Layout, device: str, results: Results) -> None:
                     results.head_rows("test", arm.name, member, task, logits, labels, class_ids, task_of_class,
                                       norms, biases)
                     balanced.append(_balanced_probabilities(logits, norms, class_ids, task_of_class))
+                    if task == FINAL_TASK:
+                        store.save(arm.name, member, "test", logits=logits, labels=labels,
+                                   sample_ids=test_ids[keep], class_ids=class_ids, norms=norms, biases=biases,
+                                   counts=train_counts[member] if train_counts else None)
                     saved = recomputed if saved is None else saved
                 if saved is not None:
                     probabilities.append(saved)
@@ -441,6 +512,10 @@ def run_merging(layout: Layout, device: str, results: Results) -> None:
                 biases = head_row_biases(state, env.head_bias_key, rows)
                 results.head_rows("validation", arm.name, member, task, logits, labels, class_ids, task_of_class,
                                   norms, biases)
+                if task == FINAL_TASK:
+                    store.save(arm.name, member, "validation", logits=logits, labels=labels,
+                               sample_ids=fold_ids[keep], class_ids=class_ids, norms=norms, biases=biases,
+                               counts=train_counts[member] if train_counts else None)
                 balanced_cil = diagnostics.cil_predictions(
                     _balanced_probabilities(logits, norms, class_ids, task_of_class), class_ids)
                 folds.add((arm.name, task), labels=labels, cil=cil, til=til, balanced=balanced_cil)
@@ -457,6 +532,7 @@ def run_merging(layout: Layout, device: str, results: Results) -> None:
             cil_f1, til_f1 = results.boundary("validation", arm.name, task, oof["labels"], class_ids, task_of_class,
                                               oof["cil"], oof["til"], oof["balanced"])
             results.ladder.append(_ladder_row("validation", arm.name, task, expert_scores, til_f1, cil_f1))
+    store.finish([arm.name for arm in layout.arms])
 
 
 def _ladder_row(split, arm, task, expert_scores, merged_til, merged_cil):
@@ -501,7 +577,7 @@ def _cl_best_model(member_root: Path, task: int) -> Path:
     return path
 
 
-def run_cl(layout: Layout, results: Results) -> None:
+def run_cl(layout: Layout, results: Results, store: HeadLogitStore) -> None:
     arm = layout.arms[0].name
     configs = [_read_json(root / "run_config.json") for root in layout.member_roots]
     resolved = configs[0]["resolved"]
@@ -513,6 +589,16 @@ def run_cl(layout: Layout, results: Results) -> None:
     task_of_class = {int(raw): int(task["task_id"]) for task in resolved["task_spec"]["tasks"]
                      for raw in task["classes"]}
     head_row = {int(raw): index for index, raw in enumerate(resolved["global_raw_class_order"])}
+    store.task_of_class = task_of_class
+    context = None
+    if store.enabled:
+        args = _arguments(configs[0])
+        if any(_arguments(config).fold_assignments != args.fold_assignments for config in configs):
+            raise ValueError("CL members disagree on the fold assignments.")
+        context = prepare_development_fold_context(
+            args.fold_assignments, args.fold_manifest,
+            source_paths={"train": args.train, "validation": args.validation, "test": args.test},
+        )
     for split in SPLITS:
         for task in TASKS:
             members = []
@@ -530,6 +616,10 @@ def run_cl(layout: Layout, results: Results) -> None:
                 norms = head_row_norms(state, weight_key, rows)
                 biases = head_row_biases(state, bias_key, rows)
                 results.head_rows(split, arm, member, task, logits, labels, class_ids, task_of_class, norms, biases)
+                if task == FINAL_TASK and store.enabled:
+                    store.save(arm, member, split, logits=logits, labels=labels, sample_ids=artifact.sample_ids,
+                               class_ids=class_ids, norms=norms, biases=biases,
+                               counts=_train_class_counts(context, member, class_ids))
                 members.append({"labels": labels, "ids": np.asarray(artifact.sample_ids), "class_ids": class_ids,
                                 "probabilities": probabilities,
                                 "balanced": _balanced_probabilities(logits, norms, class_ids, task_of_class)})
@@ -558,22 +648,24 @@ def run_cl(layout: Layout, results: Results) -> None:
             if split == "test" and packaged is not None:
                 results.check("cil_vs_packaged_macro_f1", arm, None, task, "test", abs(cil_f1 - packaged), 1e-9)
         _log(f"{split}: done")
+    store.finish([arm])
 
 
 # --------------------------------------------------------------------------- driver
 
 
-def run(root: Path, out: Path, device: str) -> Path:
+def run(root: Path, out: Path, device: str, *, keep_logits: bool = False) -> Path:
     layout = detect_layout(root)
     if out.exists():
         raise FileExistsError(f"Diagnostics output already exists; never overwrite: {out}")
-    results = Results()
-    _log(f"layout={layout.kind} arms={[arm.name for arm in layout.arms]}")
-    if layout.kind == "cl":
-        run_cl(layout, results)
-    else:
-        run_merging(layout, engine.resolve_device(device), results)
     out.mkdir(parents=True)
+    results = Results()
+    store = HeadLogitStore(out / HEAD_LOGITS_DIR if keep_logits else None, layout.kind)
+    _log(f"layout={layout.kind} arms={[arm.name for arm in layout.arms]} keep_logits={keep_logits}")
+    if layout.kind == "cl":
+        run_cl(layout, results, store)
+    else:
+        run_merging(layout, engine.resolve_device(device), results, store)
     frames = {
         "cil_til_balanced.csv": pd.DataFrame(results.summary),
         "old_new_f1.csv": pd.DataFrame(results.old_new),
@@ -670,9 +762,11 @@ def main(argv: list[str] | None = None) -> Path:
     parser.add_argument("root", type=Path)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--device", default="auto")
+    parser.add_argument("--keep-logits", action="store_true",
+                        help=f"Also write final-task logits and head statistics to <out>/{HEAD_LOGITS_DIR}/.")
     args = parser.parse_args(argv)
     root = args.root.resolve()
-    return run(root, args.out or root / "diagnostics", args.device)
+    return run(root, args.out or root / "diagnostics", args.device, keep_logits=args.keep_logits)
 
 
 if __name__ == "__main__":

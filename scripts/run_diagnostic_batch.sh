@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Wave-1 head diagnostics: DDINet head-to-tail, ER -> EWC -> TA -> OPCM(task0) -> MagMax(task0).
+# Head-diagnostic batches on DDINet head-to-tail.
+#   CIL_DIAGNOSTIC_WAVE=head_logits (default): ER -> OPCM(task0) -> MagMax(task0), keeping final-task logits
+#   CIL_DIAGNOSTIC_WAVE=wave1                : ER -> EWC -> TA -> OPCM(task0) -> MagMax(task0), no logits
 # Each run: train -> diagnose (validation + test) -> keep small results -> delete its work directory.
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${CIL_PYTHON:-$PROJECT_ROOT/.venv/bin/python}"
-BATCH_ROOT="$PROJECT_ROOT/outputs/diagnostic_wave1_ddinet_head_to_tail_seed0"
+WAVE="${CIL_DIAGNOSTIC_WAVE:-head_logits}"
+case "$WAVE" in wave1|head_logits) ;; *) echo "[STOP] Unknown CIL_DIAGNOSTIC_WAVE=$WAVE" >&2; exit 2 ;; esac
+BATCH_ROOT="$PROJECT_ROOT/outputs/diagnostic_${WAVE}_ddinet_head_to_tail_seed0"
 SCRIPT_PATH="$PROJECT_ROOT/scripts/run_diagnostic_batch.sh"
 ENTRY="$PROJECT_ROOT/src/training/diagnostic_batch.py"
 ACTION="${1:-status}"
@@ -22,9 +26,9 @@ launch() {
   mkdir -p "$BATCH_ROOT"
   exec 9>"$BATCH_ROOT/.batch.lock"
   flock -n 9 || { echo "[STOP] The diagnostic batch is already running." >&2; exit 1; }
-  nohup bash "$SCRIPT_PATH" _worker "$@" >> "$BATCH_ROOT/batch.log" 2>&1 < /dev/null &
+  CIL_DIAGNOSTIC_WAVE="$WAVE" nohup bash "$SCRIPT_PATH" _worker "$@" >> "$BATCH_ROOT/batch.log" 2>&1 < /dev/null &
   printf '%s\n' "$!" > "$BATCH_ROOT/job.pid"
-  echo "[STARTED] PID=$(<"$BATCH_ROOT/job.pid")"
+  echo "[STARTED] wave=$WAVE PID=$(<"$BATCH_ROOT/job.pid")"
   echo "[PROGRESS] bash scripts/run_diagnostic_batch.sh status   |   follow"
   echo "[LOG] $BATCH_ROOT/batch.log"
 }
@@ -35,7 +39,7 @@ case "$ACTION" in
     # Builds the fingerprint cache and raw-identity fold artifacts when missing (same as the table runs).
     CIL_PYTHON="$PYTHON" bash scripts/run_ewc_ddinet_head_to_tail_full.sh prepare
     mkdir -p "$BATCH_ROOT"
-    flock -n "$BATCH_ROOT/.batch.lock" "$PYTHON" "$ENTRY" check --root "$BATCH_ROOT"
+    flock -n "$BATCH_ROOT/.batch.lock" "$PYTHON" "$ENTRY" check --wave "$WAVE" --root "$BATCH_ROOT"
     ;;
   start)
     if [[ -f "$BATCH_ROOT/state.json" ]]; then
@@ -55,7 +59,7 @@ case "$ACTION" in
     flock -n 9 || { echo "[STOP] Another diagnostic-batch operation holds the lock." >&2; exit 1; }
     cd "$PROJECT_ROOT"
     export CIL_COMPARISON_LOCK_FD=9
-    exec "$PYTHON" -u "$ENTRY" run --root "$BATCH_ROOT" "$@"
+    exec "$PYTHON" -u "$ENTRY" run --wave "$WAVE" --root "$BATCH_ROOT" "$@"
     ;;
   stop)
     if ! running; then echo "[NOT RUNNING]"; exit 0; fi
@@ -71,8 +75,9 @@ case "$ACTION" in
     exit 1
     ;;
   status)
+    echo "[WAVE] $WAVE ($BATCH_ROOT)"
     if running; then echo "[RUNNING] PID=$(<"$BATCH_ROOT/job.pid")"; else echo "[NOT RUNNING]"; fi
-    "$PYTHON" "$ENTRY" status --root "$BATCH_ROOT"
+    "$PYTHON" "$ENTRY" status --wave "$WAVE" --root "$BATCH_ROOT"
     ;;
   follow) tail -n 60 -F "$BATCH_ROOT/batch.log" ;;
   *)

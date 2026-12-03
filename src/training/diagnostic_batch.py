@@ -7,7 +7,12 @@ CIL Macro-F1 with the table, then delete the run's work directory.  A run
 whose CIL deviates more than ``TOLERANCE`` from its table value stops the
 batch and keeps its output for inspection.
 
-Driven by ``scripts/run_diagnostic_batch.sh`` (check/start/resume/status/follow).
+Two waves (``--wave``): ``wave1`` (five runs, measurement only) and
+``head_logits`` (ER, OPCM task-0 base, MagMax task-0 base, also keeping the
+final task's logits under ``results/<run>/head_logits/`` for head studies).
+
+Driven by ``scripts/run_diagnostic_batch.sh`` (check/start/resume/status/follow/stop);
+``CIL_DIAGNOSTIC_WAVE`` selects the wave there (default head_logits).
 """
 from __future__ import annotations
 
@@ -57,7 +62,30 @@ RUNS = (
 )
 TOLERANCE = 0.01
 MEMBERS = (0, 1, 2)
-DEFAULT_ROOT = PROJECT_ROOT / "outputs" / "diagnostic_wave1_ddinet_head_to_tail_seed0"
+
+
+@dataclass(frozen=True)
+class Wave:
+    name: str
+    runs: tuple[Run, ...]
+    keep_logits: bool
+
+
+# wave1: the five-run measurement (no logits kept).  head_logits: the three
+# runs chosen for head studies (TA shares OPCM-task0's experts and head; EWC's
+# backbone is already broken), keeping final-task logits for post-hoc fixes.
+WAVES = {
+    "wave1": Wave("wave1", RUNS, keep_logits=False),
+    "head_logits": Wave("head_logits", (RUNS[0], RUNS[3], RUNS[4]), keep_logits=True),
+}
+
+
+def default_root(wave: str) -> Path:
+    return PROJECT_ROOT / "outputs" / f"diagnostic_{wave}_ddinet_head_to_tail_seed0"
+
+
+DEFAULT_ROOT = default_root("wave1")
+HEAD_LOGITS_DIR = "head_logits"
 DIAGNOSTIC_FILES = (
     "cil_til_balanced.csv", "old_new_f1.csv", "task_confusion.csv", "merging_ladder.csv",
     "task_head_norms.csv", "task_vector_geometry.csv", "consistency_check.csv", "SUMMARY.md",
@@ -189,32 +217,46 @@ def final_cil(run: Run, output: Path) -> float:
     return float(summary["final_macro_f1"])
 
 
-def diagnostics_complete(directory: Path) -> bool:
+def diagnostics_complete(directory: Path, *, keep_logits: bool = False) -> bool:
     archive = next(iter(directory.glob("*_diagnostics.zip")), None) if directory.is_dir() else None
     if archive is None or not all((directory / name).is_file() for name in DIAGNOSTIC_FILES):
         return False
     try:
         with zipfile.ZipFile(archive) as zipped:
-            return set(DIAGNOSTIC_FILES) <= set(zipped.namelist()) and zipped.testzip() is None
+            if not (set(DIAGNOSTIC_FILES) <= set(zipped.namelist()) and zipped.testzip() is None):
+                return False
     except zipfile.BadZipFile:
         return False
+    if keep_logits:
+        meta = directory / HEAD_LOGITS_DIR / "meta.json"
+        if not meta.is_file():
+            return False
+        files = read_json(meta)["files"]
+        if not files or not all((directory / HEAD_LOGITS_DIR / name).is_file() for name in files):
+            return False
+    return True
 
 
 # --------------------------------------------------------------------------- batch (parent process)
 
 
-def _plan() -> dict:
-    return {"wave": 1, "backbone": "ddinet", "protocol": "head_to_tail", "seed": 0, "fold_seed": 42,
-            "tolerance": TOLERANCE, "runs": [asdict(run) for run in RUNS],
+def _plan(wave: Wave) -> dict:
+    plan = {"wave": 1 if wave.name == "wave1" else wave.name, "backbone": "ddinet", "protocol": "head_to_tail",
+            "seed": 0, "fold_seed": 42, "tolerance": TOLERANCE, "runs": [asdict(run) for run in wave.runs],
             "task_file_sha256": file_hash(paths()["task_file"]), "config_sha256": file_hash(paths()["config"])}
+    if wave.keep_logits:
+        plan["keep_logits"] = True       # wave1's plan stays byte-identical to its saved state
+    return plan
 
 
-def _child(root: Path, action: str, run: Run, log: Path, execute=None) -> None:
-    command = [sys.executable, "-u", str(Path(__file__).resolve()), action, "--root", str(root), "--run", run.name]
+def _child(root: Path, action: str, run: Run, log: Path, wave: Wave, execute=None) -> None:
+    command = [sys.executable, "-u", str(Path(__file__).resolve()), action, "--root", str(root), "--run", run.name,
+               "--wave", wave.name]
     (execute or run_process)(command, log)
 
 
-def process_run(root: Path, run: Run, state: dict, *, accept_deviation: set[str], execute=None) -> None:
+def process_run(root: Path, run: Run, state: dict, *, accept_deviation: set[str], wave: Wave = WAVES["wave1"],
+                execute=None) -> None:
     home = root / "work" / run.name
     output = home / "output"
     record = state["results"].setdefault(run.name, {"status": "pending"})
@@ -224,19 +266,19 @@ def process_run(root: Path, run: Run, state: dict, *, accept_deviation: set[str]
     if not output.joinpath("ensemble_summary.json").is_file() and not (
             output / "offline_evaluation" / "task_7" / "test_threshold_report.json").is_file():
         print(f"[TRAIN] {run.name}; log={home / 'train.log'}", flush=True)
-        _child(root, "_train", run, home / "train.log", execute)
+        _child(root, "_train", run, home / "train.log", wave, execute)
     cil = final_cil(run, output)
     if not math.isfinite(cil) or not 0 <= cil <= 1:
         raise ValueError(f"Invalid final Macro-F1 for {run.name}: {cil}")
     record.update(cil_macro_f1=cil, reference=run.reference)
 
     diagnostics = output / "diagnostics"
-    if not diagnostics_complete(diagnostics):
+    if not diagnostics_complete(diagnostics, keep_logits=wave.keep_logits):
         if diagnostics.exists():
             remove_owned_directory(diagnostics, output)   # interrupted while writing
         print(f"[DIAGNOSE] {run.name}; log={home / 'diagnose.log'}", flush=True)
-        _child(root, "_diagnose", run, home / "diagnose.log", execute)
-    if not diagnostics_complete(diagnostics):
+        _child(root, "_diagnose", run, home / "diagnose.log", wave, execute)
+    if not diagnostics_complete(diagnostics, keep_logits=wave.keep_logits):
         raise RuntimeError(f"Diagnostics for {run.name} are incomplete.")
     destination = root / "results" / run.name
     if destination.exists():
@@ -263,22 +305,23 @@ def process_run(root: Path, run: Run, state: dict, *, accept_deviation: set[str]
           + ("" if deviation is None else f" deviation={deviation:.6f}") + " work directory removed", flush=True)
 
 
-def run_batch(root: Path, *, accept_deviation: set[str] = frozenset(), execute=None) -> Path:
+def run_batch(root: Path, *, wave: Wave = WAVES["wave1"], accept_deviation: set[str] = frozenset(),
+              execute=None) -> Path:
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     state_path = root / "state.json"
-    state = read_json(state_path) if state_path.exists() else {"plan": _plan(), "results": {}}
-    if state["plan"] != _plan():
+    state = read_json(state_path) if state_path.exists() else {"plan": _plan(wave), "results": {}}
+    if state["plan"] != _plan(wave):
         raise ValueError("Saved progress belongs to a different batch plan (runs, task file or recipe changed).")
     try:
-        for run in RUNS:
+        for run in wave.runs:
             if state["results"].get(run.name, {}).get("status") == "done":
                 continue
-            process_run(root, run, state, accept_deviation=set(accept_deviation), execute=execute)
-        archive = render(root, state)
+            process_run(root, run, state, accept_deviation=set(accept_deviation), wave=wave, execute=execute)
+        archive = render(root, state, wave)
         state.update(status="complete", current=None, error=None)
         write_json(state_path, state)
-        print(f"[COMPLETE] {len(RUNS)}/{len(RUNS)} runs. Send this file: {archive}", flush=True)
+        print(f"[COMPLETE] {len(wave.runs)}/{len(wave.runs)} runs. Send this file: {archive}", flush=True)
         return archive
     except SystemExit:
         raise
@@ -289,11 +332,11 @@ def run_batch(root: Path, *, accept_deviation: set[str] = frozenset(), execute=N
         raise
 
 
-def render(root: Path, state: dict) -> Path:
+def render(root: Path, state: dict, wave: Wave = WAVES["wave1"]) -> Path:
     import pandas as pd
 
     rows, ladder, heads, shares = [], [], [], []
-    for run in RUNS:
+    for run in wave.runs:
         result = root / "results" / run.name
         summary = pd.read_csv(result / "cil_til_balanced.csv")
         rows.append(summary[summary.task == 7].assign(run=run.name))
@@ -319,7 +362,7 @@ def render(root: Path, state: dict) -> Path:
         "tolerance": TOLERANCE,
         "status": "new_number" if run.reference is None else (
             "ok" if state["results"][run.name]["deviation"] <= TOLERANCE else "accepted_deviation"),
-    } for run in RUNS])
+    } for run in wave.runs])
     reproduction.to_csv(root / "reproduction_check.csv", index=False)
 
     def table(frames, columns):
@@ -333,9 +376,14 @@ def render(root: Path, state: dict) -> Path:
         return stream.getvalue()
 
     lines = [
-        "# Wave 1 head diagnostics — DDINet head-to-tail, seed 0", "",
+        f"# Head diagnostics ({wave.name}) — DDINet head-to-tail, seed 0", "",
         "Task 7 (178 classes). Test: mean of the three members. Validation: out-of-fold. "
         "Choose head fixes on validation; report on test.", "",
+    ]
+    if wave.keep_logits:
+        lines += [f"Final-task logits and head statistics are kept on the server in "
+                  f"`results/<run>/{HEAD_LOGITS_DIR}/` (not in this ZIP).", ""]
+    lines += [
         "## Reproduction check (test CIL vs table)", "",
         table([reproduction], ["run", "reference", "cil_macro_f1", "deviation", "status"]), "",
         "## CIL / TIL / head-balanced Macro-F1", "",
@@ -356,7 +404,7 @@ def render(root: Path, state: dict) -> Path:
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
         for name in ("SUMMARY.md", "reproduction_check.csv", "state.json"):
             zipped.write(root / name, name)
-        for run in RUNS:
+        for run in wave.runs:
             for path in sorted((root / "results" / run.name).iterdir()):
                 if path.suffix in {".csv", ".md", ".json"}:
                     zipped.write(path, f"results/{run.name}/{path.name}")
@@ -366,7 +414,7 @@ def render(root: Path, state: dict) -> Path:
 # --------------------------------------------------------------------------- CLI
 
 
-def check(root: Path) -> None:
+def check(root: Path, wave: Wave = WAVES["wave1"]) -> None:
     missing = [str(path) for path in required_files() if not path.is_file()]
     if missing:
         raise SystemExit("[STOP] Missing inputs (run the launcher's check, which prepares them):\n  "
@@ -378,7 +426,7 @@ def check(root: Path) -> None:
     print(f"[OK] CUDA {torch.cuda.get_device_name(0)} free={free / 1024**3:.2f} GiB total={total / 1024**3:.2f} GiB")
     configure_environment()
     from src.training import train_cil as engine
-    for run in RUNS:
+    for run in wave.runs:
         if run.kind == "cl":
             subprocess.run(cl_command(run, root / "_check" / run.name, execute=False), cwd=PROJECT_ROOT,
                            check=True, stdout=subprocess.DEVNULL)
@@ -387,18 +435,18 @@ def check(root: Path) -> None:
                 engine.parse_args(merging_arguments(run, member, root / "_check" / run.name))
         print(f"[OK] {run.name}: recipe validated (no training)")
     shutil.rmtree(root / "_check", ignore_errors=True)
-    print(f"[CHECK] {len(RUNS)} runs ready: " + " -> ".join(run.name for run in RUNS))
+    print(f"[CHECK] wave={wave.name}: {len(wave.runs)} runs ready: " + " -> ".join(run.name for run in wave.runs))
 
 
-def status(root: Path) -> None:
+def status(root: Path, wave: Wave = WAVES["wave1"]) -> None:
     state_path = root / "state.json"
     if not state_path.exists():
         print("[PENDING] No saved progress yet.")
         return
     state = read_json(state_path)
     done = sum(1 for record in state["results"].values() if record.get("status") == "done")
-    print(f"status={state.get('status')} done={done}/{len(RUNS)} current={state.get('current')}")
-    for run in RUNS:
+    print(f"status={state.get('status')} done={done}/{len(wave.runs)} current={state.get('current')}")
+    for run in wave.runs:
         record = state["results"].get(run.name, {})
         extra = ""
         if "cil_macro_f1" in record:
@@ -420,28 +468,32 @@ def status(root: Path) -> None:
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("check", "run", "status", "_train", "_diagnose"))
-    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    parser.add_argument("--wave", choices=sorted(WAVES), default="wave1")
+    parser.add_argument("--root", type=Path, default=None, help="Default: outputs/diagnostic_<wave>_ddinet_...")
     parser.add_argument("--run", choices=[run.name for run in RUNS])
     parser.add_argument("--accept-deviation", action="append", default=[], choices=[run.name for run in RUNS])
     args = parser.parse_args(argv)
-    root = args.root.resolve()
+    wave = WAVES[args.wave]
+    root = (args.root or default_root(wave.name)).resolve()
     if args.action == "check":
         root.mkdir(parents=True, exist_ok=True)
-        check(root)
+        check(root, wave)
     elif args.action == "status":
-        status(root)
+        status(root, wave)
     elif args.action == "run":
-        run_batch(root, accept_deviation=set(args.accept_deviation))
+        run_batch(root, wave=wave, accept_deviation=set(args.accept_deviation))
     else:
         if args.run is None:
             parser.error(f"{args.action} requires --run")
         run = run_by_name(args.run)
+        if run not in wave.runs:
+            parser.error(f"Run {run.name} is not part of wave {wave.name}.")
         output = root / "work" / run.name / "output"
         if args.action == "_train":
             train_run(run, output)
         else:
             from src.eval import diagnose_run
-            diagnose_run.main([str(output), "--device", "cuda"])
+            diagnose_run.main([str(output), "--device", "cuda", *(["--keep-logits"] if wave.keep_logits else [])])
 
 
 if __name__ == "__main__":

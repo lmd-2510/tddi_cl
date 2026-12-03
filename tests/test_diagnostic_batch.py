@@ -46,7 +46,7 @@ class FakeChildren:
         self.fail = set(fail or ())
 
     def __call__(self, command, log):
-        action, root, name = command[3], command[5], command[7]
+        action, root, name, wave = command[3], command[5], command[7], command[9]
         self.calls.append((action, name))
         run = batch.run_by_name(name)
         output = batch.Path(root) / "work" / name / "output"
@@ -68,6 +68,16 @@ class FakeChildren:
                 (output / "ensemble_summary.json").write_text(json.dumps(summary))
         else:
             _write_diagnostics(output / "diagnostics", merging=run.kind == "merging")
+            if batch.WAVES[wave].keep_logits:
+                logits = output / "diagnostics" / "head_logits"
+                (logits / run.name).mkdir(parents=True)
+                files = []
+                for member in range(3):
+                    for split in ("validation", "test"):
+                        np.savez_compressed(logits / run.name / f"member_{member}_{split}.npz",
+                                            logits=np.zeros((2, 3), dtype=np.float16))
+                        files.append(f"{run.name}/member_{member}_{split}.npz")
+                (logits / "meta.json").write_text(json.dumps({"files": files}))
 
 
 def test_runs_in_order_keeps_results_and_deletes_work(tmp_path):
@@ -124,6 +134,30 @@ def test_failure_resumes_from_the_failed_run(tmp_path):
     trains = [name for action, name in children.calls if action == "_train"]
     assert trains.count("er") == 1 and trains.count("task_arithmetic") == 1   # training reused
     assert children.calls.count(("_diagnose", "task_arithmetic")) == 2
+
+
+def test_head_logits_wave_keeps_logits_on_disk_but_not_in_the_zip(tmp_path):
+    children = FakeChildren()
+    wave = batch.WAVES["head_logits"]
+    archive = batch.run_batch(tmp_path, wave=wave, execute=children)
+    assert [name for action, name in children.calls if action == "_train"] == ["er", "opcm_task0", "magmax_task0"]
+    assert not any((tmp_path / "work").iterdir())
+    for run in wave.runs:
+        kept = tmp_path / "results" / run.name / "head_logits"
+        assert (kept / "meta.json").is_file() and len(list(kept.glob("*/*.npz"))) == 6
+    with zipfile.ZipFile(archive) as zipped:
+        assert not any(name.endswith(".npz") for name in zipped.namelist())
+    assert "kept on the server" in (tmp_path / "SUMMARY.md").read_text()
+    # Diagnostics without the kept logits are incomplete for this wave and are redone.
+    assert not batch.diagnostics_complete(tmp_path / "results" / "er" / "missing", keep_logits=True)
+    with pytest.raises(ValueError, match="different batch plan"):
+        batch.run_batch(tmp_path, wave=batch.WAVES["wave1"], execute=children)
+
+
+def test_wave1_plan_is_unchanged_for_saved_progress():
+    plan = batch._plan(batch.WAVES["wave1"])
+    assert plan["wave"] == 1 and "keep_logits" not in plan
+    assert [run["name"] for run in plan["runs"]] == ["er", "ewc", "task_arithmetic", "opcm_task0", "magmax_task0"]
 
 
 def test_recipes_match_the_table_launchers(tmp_path):
