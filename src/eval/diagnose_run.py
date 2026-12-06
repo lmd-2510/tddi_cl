@@ -331,8 +331,10 @@ class MemberEnv:
 def prepare_member(config: dict, device: str) -> MemberEnv:
     """Rebuild one member's data context and model exactly as training did.
 
-    Merging runs (DDINet/MFP) and, for feature export, frozen-fold CL runs
-    (whose run_config keeps the hashes under ``resolved``).
+    Merging runs and, for feature export, frozen-fold CL runs (whose
+    run_config keeps the hashes under ``resolved``).  TDDI merging runs save no
+    ``arguments``; callers that hold the training arguments pass them in the
+    config (see ``src.eval.final_head``).
     """
 
     args = _arguments(config)
@@ -342,8 +344,6 @@ def prepare_member(config: dict, device: str) -> MemberEnv:
                   "preprocessing_sha256": config["resolved"]["preprocessing_sha256"]}
     ddinet = args.variant == "ddinet_multiclass_cil"
     mfp = args.variant == "mfp_siamese_member"
-    if not (ddinet or mfp or cl):
-        raise ValueError(f"Merging diagnostics support DDINet and MFP-Siamese, got {args.variant}.")
     if mfp:
         args._merging_fingerprint_cache = load_morgan_fingerprint_cache(
             args.mfp_fingerprint_cache, expected_config=MorganFingerprintConfig(n_bits=2048, consumer="mfp_siamese"))

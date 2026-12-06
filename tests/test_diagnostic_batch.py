@@ -118,6 +118,8 @@ def test_runs_in_order_keeps_results_and_deletes_work(tmp_path):
     with zipfile.ZipFile(archive) as zipped:
         names = zipped.namelist()
     assert "SUMMARY.md" in names and "reproduction_check.csv" in names
+    with zipfile.ZipFile(archive) as zipped:
+        assert json.loads(zipped.read("state.json"))["status"] == "complete"
     assert "results/er/cil_til_balanced.csv" in names
     assert not any(name.endswith((".pt", ".npz")) for name in names)
 

@@ -101,3 +101,10 @@ def _check_cl_diagnostics(root):
     assert set(head.split) == {"validation", "test"} and set(head.member) == {0, 1, 2}
     assert pd.read_csv(out / "task_confusion.csv").groupby(["split", "task"])["count"].sum().gt(0).all()
     assert (out / "merging_ladder.csv").read_text().strip() == ""
+    # Full-table head fix (in memory): tau = 0 reproduces the offline-evaluation final-task score exactly.
+    from src.eval import final_head
+
+    fixed = final_head.select(final_head.cl_source(root))
+    report = json.loads((root / "offline_evaluation/task_7/test_threshold_report.json").read_text())
+    assert abs(fixed["raw_test_macro_f1"] - report["full_set"]["macro_f1"]) < 1e-12
+    assert fixed["head_validation_macro_f1"] >= fixed["raw_validation_macro_f1"]

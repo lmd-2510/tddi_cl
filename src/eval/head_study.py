@@ -112,25 +112,36 @@ class Source:
         return np.concatenate([m.label_index for m in self.members[split]])
 
 
+def make_member(*, logits, labels, sample_ids, class_ids, norms, biases, counts,
+                task_of_class: dict[int, int], where: str = "member"):
+    """One member's final-task head inputs; ``counts`` are its train-fold class counts."""
+
+    ids = np.asarray(class_ids, dtype=np.int64)
+    logits = np.asarray(logits, dtype=np.float32)
+    labels = np.asarray(labels, dtype=np.int64)
+    if logits.shape != (len(labels), len(ids)) or not np.isfinite(logits).all():
+        raise ValueError(f"{where}: logits must be finite with shape (samples, classes).")
+    norms = np.asarray(norms, dtype=np.float64)
+    counts = np.maximum(np.asarray(counts, dtype=np.float64), 1.0)
+    tasks = np.asarray([task_of_class[int(raw)] for raw in ids], dtype=np.int64)
+    task_counts = {t: counts[tasks == t].sum() for t in np.unique(tasks)}
+    member = Member(
+        logits=logits, labels=labels, label_index=_column(labels, ids), sample_ids=np.asarray(sample_ids),
+        bias=np.asarray(biases, dtype=np.float32), log_norm=np.log(np.maximum(norms, 1e-12)),
+        log_prior=np.log(counts / counts.sum()),
+        log_task_prior=np.log(np.asarray([task_counts[t] for t in tasks]) / counts.sum()))
+    return member, ids, tasks
+
+
 def _load_member(path: Path, class_ids: np.ndarray | None, task_of_class: dict[int, int]):
     with np.load(path, allow_pickle=False) as kept:
         ids = np.asarray(kept["class_ids"], dtype=np.int64)
         if class_ids is not None and not np.array_equal(ids, class_ids):
             raise ValueError(f"{path}: class ids differ from the other members.")
-        logits = np.asarray(kept["logits"], dtype=np.float32)
-        labels = np.asarray(kept["labels"], dtype=np.int64)
-        norms = np.asarray(kept["head_row_norm"], dtype=np.float64)
-        counts = np.maximum(np.asarray(kept["train_class_count"], dtype=np.float64), 1.0)
-        member = Member(
-            logits=logits, labels=labels, label_index=_column(labels, ids), sample_ids=np.asarray(kept["sample_ids"]),
-            bias=np.asarray(kept["head_bias"], dtype=np.float32), log_norm=np.log(np.maximum(norms, 1e-12)),
-            log_prior=np.log(counts / counts.sum()), log_task_prior=np.zeros(len(ids)))
-    if logits.shape != (len(labels), len(ids)) or not np.isfinite(logits).all():
-        raise ValueError(f"{path}: logits must be finite with shape (samples, classes).")
-    tasks = np.asarray([task_of_class[int(raw)] for raw in ids], dtype=np.int64)
-    task_counts = {t: counts[tasks == t].sum() for t in np.unique(tasks)}
-    member.log_task_prior = np.log(np.asarray([task_counts[t] for t in tasks]) / counts.sum())
-    return member, ids, tasks
+        return make_member(
+            logits=kept["logits"], labels=kept["labels"], sample_ids=kept["sample_ids"], class_ids=ids,
+            norms=kept["head_row_norm"], biases=kept["head_bias"], counts=kept["train_class_count"],
+            task_of_class=task_of_class, where=str(path))
 
 
 def _column(labels: np.ndarray, class_ids: np.ndarray) -> np.ndarray:

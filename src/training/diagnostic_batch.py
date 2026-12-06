@@ -348,9 +348,10 @@ def run_batch(root: Path, *, wave: Wave = WAVES["wave1"], accept_deviation: set[
             if state["results"].get(run.name, {}).get("status") == "done":
                 continue
             process_run(root, run, state, accept_deviation=set(accept_deviation), wave=wave, execute=execute)
-        archive = render(root, state, wave)
+        # Mark complete first so the state.json packed into the review ZIP is final.
         state.update(status="complete", current=None, error=None)
         write_json(state_path, state)
+        archive = render(root, state, wave)
         print(f"[COMPLETE] {len(wave.runs)}/{len(wave.runs)} runs. Send this file: {archive}", flush=True)
         return archive
     except SystemExit:
