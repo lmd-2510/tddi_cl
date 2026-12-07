@@ -257,3 +257,87 @@ def test_tddi_task0_opcm_combo_new_head_from_real_checkpoints(data, tiny, monkey
     (output.parent / "result.json").unlink()
     table.run_combo(root, "head_to_tail", "tddi", "opcm")
     assert table.read_json(output.parent / "result.json") == result
+
+
+def test_available_memory_reads_meminfo(tmp_path):
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       65011712 kB" + chr(10) + "MemAvailable:   15728640 kB" + chr(10))
+    assert table.available_memory_gb(meminfo) == pytest.approx(15.0)
+    assert table.available_memory_gb(tmp_path / "missing") is None
+
+
+def test_wait_for_memory_blocks_until_enough_ram():
+    readings, slept = iter([8.5, 12.0, 20.0]), []
+    assert table.wait_for_memory(15, read=lambda: next(readings), sleep=slept.append, poll=7) == 20.0
+    assert slept == [7, 7]
+    assert table.wait_for_memory(15, read=lambda: None, sleep=lambda s: pytest.fail("no wait")) is None
+
+
+def test_auto_resume_retries_a_killed_run_then_completes(tmp_path):
+    root = tmp_path / "batch"
+    calls, waits = Counter(), []
+
+    def execute(root, protocol, backbone, method):
+        key = table.key_of(protocol, backbone, method)
+        calls[key] += 1
+        (root / "work" / key).mkdir(parents=True, exist_ok=True)
+        if key == "head_to_tail_tddi_ider" and calls[key] <= 2:
+            raise RuntimeError("Run exited with code 1 (train_cil died with SIGKILL)")
+        return fake_result(protocol, backbone, method)
+
+    run = lambda root: table.run_batch(root, execute=execute, prepare=lambda *args: None)
+    table.run_with_auto_resume(root, run=run, max_retries=3, wait=lambda: waits.append(1), sleep=lambda s: None)
+    assert table.read_json(root / "state.json")["status"] == "complete"
+    assert calls["head_to_tail_tddi_ider"] == 3 and calls["head_to_tail_tddi_ewc"] == 1 and len(waits) == 2
+
+
+def test_auto_resume_stops_after_max_retries_and_never_retries_a_stop(tmp_path):
+    root = tmp_path / "batch"
+
+    def broken(root, protocol, backbone, method):
+        (root / "work" / table.key_of(protocol, backbone, method)).mkdir(parents=True, exist_ok=True)
+        raise ValueError("a real bug")
+
+    run = lambda root: table.run_batch(root, execute=broken, prepare=lambda *args: None)
+    attempts = []
+    with pytest.raises(ValueError, match="a real bug"):
+        table.run_with_auto_resume(root, run=run, max_retries=2, wait=lambda: attempts.append(1), sleep=lambda s: None)
+    assert len(attempts) == 2 and table.read_json(root / "state.json")["status"] == "failed"
+
+    def stopped(root):
+        raise KeyboardInterrupt("Batch interrupted")
+
+    with pytest.raises(KeyboardInterrupt):
+        table.run_with_auto_resume(root, run=stopped, wait=lambda: pytest.fail("a stop is not retried"), sleep=lambda s: None)
+
+
+def test_was_killed_reads_exit_code_and_only_the_last_traceback(tmp_path):
+    assert table.was_killed(tmp_path, None, RuntimeError("Run exited with code -9; inspect x"))
+    assert not table.was_killed(tmp_path, None, RuntimeError("Run exited with code 1; inspect x"))
+    log = tmp_path / "work/head_to_tail_tddi_ider/monitor/main.log"
+    log.parent.mkdir(parents=True)
+    kill = "Traceback (most recent call last):\n  ...\nCalledProcessError: Command '[...]' died with <Signals.SIGKILL: 9>.\n"
+    bug = "Traceback (most recent call last):\n  ...\nValueError: a real bug\n"
+    error = RuntimeError("Run exited with code 1; inspect log")
+    log.write_text("training...\n" + kill)
+    assert table.was_killed(tmp_path, "head_to_tail_tddi_ider", error)
+    log.write_text("training...\n" + kill + "resumed...\n" + bug)       # an old kill never hides a later bug
+    assert not table.was_killed(tmp_path, "head_to_tail_tddi_ider", error)
+    assert not table.was_killed(tmp_path, "head_to_tail_tddi_er", error)
+
+
+def test_oom_kills_are_resumed_without_limit(tmp_path):
+    root = tmp_path / "batch"
+    calls = Counter()
+
+    def execute(root, protocol, backbone, method):
+        key = table.key_of(protocol, backbone, method)
+        calls[key] += 1
+        (root / "work" / key).mkdir(parents=True, exist_ok=True)
+        if key == "shuffled_mfp_er" and calls[key] <= 6:
+            raise RuntimeError("Run exited with code -9; inspect log")
+        return fake_result(protocol, backbone, method)
+
+    run = lambda root: table.run_batch(root, execute=execute, prepare=lambda *args: None)
+    table.run_with_auto_resume(root, run=run, max_retries=1, wait=lambda: None, sleep=lambda s: None)
+    assert table.read_json(root / "state.json")["status"] == "complete" and calls["shuffled_mfp_er"] == 7

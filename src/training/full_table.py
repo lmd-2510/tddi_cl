@@ -11,6 +11,9 @@ Order = the table's columns: head-to-tail TDDI (EWC .. MagMax), DDINet, MFP,
 then shuffled seed 0 TDDI, DDINet, MFP.  A raw score that differs from the old
 table never stops the batch; it is only recorded in ``macro_f1.csv``.
 
+Before each run the batch waits until 15 GB of RAM is available; a failed run (e.g. an OOM
+kill) is resumed automatically from its saved checkpoints: kills without limit, other errors up to 3 times.
+
 Server use: ``bash scripts/run_full_table.sh {check|start|resume|status|follow}``.
 """
 from __future__ import annotations
@@ -420,6 +423,109 @@ def run_combo(root, protocol, backbone, method):
         "merging_base": base if method in MERGING else None})
 
 
+# --------------------------------------------------------------------------- RAM guard / auto-resume
+
+
+MIN_AVAILABLE_GB = 15.0
+MAX_RETRIES = 3          # automatic resumes per run after a real error; OOM kills are resumed without limit
+RETRY_COOLDOWN_SECONDS = 120
+MEMORY_POLL_SECONDS = 60
+
+
+def available_memory_gb(meminfo=Path("/proc/meminfo")):
+    """MemAvailable in GB, or None where /proc/meminfo does not exist (not Linux)."""
+
+    try:
+        for line in Path(meminfo).read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1048576
+    except OSError:
+        return None
+    return None
+
+
+def wait_for_memory(min_gb, *, read=available_memory_gb, sleep=None, poll=MEMORY_POLL_SECONDS):
+    """Block until at least ``min_gb`` of RAM is available (no-op when it cannot be read)."""
+
+    import time
+
+    sleep = time.sleep if sleep is None else sleep
+    warned = False
+    while True:
+        available = read()
+        if available is None or available >= min_gb:
+            if warned:
+                print(f"[RAM] available={available:.1f} GB >= {min_gb:g} GB; continuing", flush=True)
+            return available
+        if not warned:
+            print(f"[RAM] available={available:.1f} GB < {min_gb:g} GB; waiting (close other programs to continue)", flush=True)
+            warned = True
+        sleep(poll)
+
+
+def was_killed(root, current, error):
+    """True when the failed run was killed by a signal (an OOM kill), not a Python error.
+
+    The run's own process killed: ``run_process`` reports a negative/137 exit code.  A training
+    subprocess killed (CL runs): the run's log ends with a traceback naming SIGKILL.  Only the last
+    traceback of the log is read, so an older kill never hides a later real error.
+    """
+
+    message = str(error)
+    if "exited with code -9" in message or "exited with code 137" in message:
+        return True
+    if current is None:
+        return False
+    log = Path(root) / "work" / current / "monitor/main.log"
+    if not log.is_file():
+        return False
+    with log.open("rb") as handle:
+        handle.seek(max(0, log.stat().st_size - 65536))
+        tail = handle.read().decode("utf-8", errors="replace")
+    last = tail.rfind("Traceback (most recent call last)")
+    return last >= 0 and "Signals.SIGKILL" in tail[last:]
+
+
+def run_with_auto_resume(root, *, run=None, min_gb=MIN_AVAILABLE_GB, max_retries=MAX_RETRIES,
+                         wait=None, sleep=None, cooldown=RETRY_COOLDOWN_SECONDS, killed=None):
+    """run_batch, resumed automatically until the table is complete.
+
+    * a run killed by a signal (OOM): resumed without limit, each time after waiting for RAM;
+    * any other failure: resumed at most ``max_retries`` times per run, then the batch stops,
+      so a real bug never loops forever.
+
+    Saved results and member checkpoints make every resume continue where the run stopped.
+    A stop request (SIGTERM / Ctrl+C) is never retried.
+    """
+
+    import time
+
+    run = run_batch if run is None else run
+    wait = (lambda: wait_for_memory(min_gb)) if wait is None else wait
+    sleep = time.sleep if sleep is None else sleep
+    killed = was_killed if killed is None else killed
+    errors, kills = {}, {}
+    while True:
+        try:
+            return run(root)
+        except Exception as error:
+            state_path = Path(root) / "state.json"
+            current = read_json(state_path).get("current") if state_path.exists() else None
+            if killed(root, current, error):
+                kills[current] = kills.get(current, 0) + 1
+                label = f"[AUTO-RESUME kill #{kills[current]}, no limit]"
+            else:
+                errors[current] = errors.get(current, 0) + 1
+                if errors[current] > max_retries:
+                    print(f"[STOP] {current} failed {errors[current]} times (not a kill); fix the cause, then use resume",
+                          flush=True)
+                    raise
+                label = f"[AUTO-RESUME error {errors[current]}/{max_retries}]"
+            print(f"{label} {current}: {error}; retrying after {cooldown}s once RAM >= {min_gb:g} GB", flush=True)
+            sleep(cooldown)
+            wait()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=("prepare", "check", "run", "status", "_combo"))
@@ -427,6 +533,10 @@ def main(argv=None):
     parser.add_argument("--protocol", choices=PROTOCOLS)
     parser.add_argument("--backbone", choices=BACKBONES)
     parser.add_argument("--method", choices=METHODS)
+    parser.add_argument("--min-available-gb", type=float, default=MIN_AVAILABLE_GB,
+                        help="run: wait until this much RAM is available before each run and each auto-resume")
+    parser.add_argument("--max-retries", type=int, default=MAX_RETRIES,
+                        help="run: automatic resumes per run after a non-kill failure (OOM kills are always resumed)")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     if args.action == "status":
@@ -469,7 +579,12 @@ def main(argv=None):
                 raise RuntimeError("CUDA unavailable")
             prepare_assets(root, protocols)
 
-        run_batch(root, prepare=prepare_run)
+        def guarded(root, protocol, backbone, method):
+            wait_for_memory(args.min_available_gb)
+            return execute_combo(root, protocol, backbone, method)
+
+        run_with_auto_resume(root, run=lambda root: run_batch(root, execute=guarded, prepare=prepare_run),
+                             min_gb=args.min_available_gb, max_retries=args.max_retries)
 
 
 if __name__ == "__main__":
