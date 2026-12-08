@@ -114,7 +114,7 @@ def test_queue_column_order_failure_resume_cleanup_and_head_only_table(tmp_path)
     # Only the new-head numbers are in the table: EWC head-to-tail TDDI = 0.01 + 0.1.
     assert body[2].split("|")[2].strip() == "0.110000"
     with ZipFile(root / "full_table_review.zip") as zipped:
-        assert set(zipped.namelist()) == {"MACRO_F1_NEW_HEAD.md", "macro_f1.csv", "state.json"}
+        assert set(zipped.namelist()) == {"MACRO_F1_NEW_HEAD.md", "macro_f1.csv", "frequency_buckets.csv", "state.json"}
         assert json.loads(zipped.read("state.json"))["status"] == "complete"
     table.run_batch(root, execute=lambda *args: pytest.fail("Completed runs must be reused"),
                     prepare=lambda *args: pytest.fail("A complete batch needs no data preparation"))
@@ -174,6 +174,34 @@ def test_select_equals_stage2_head_study():
     assert fixed["head_validation_macro_f1"] == pytest.approx(stage2["validation_cil"], abs=1e-12)
     assert fixed["raw_test_macro_f1"] == pytest.approx(results["consistency"][1]["baseline_cil"], abs=1e-12)
     assert fixed["head_validation_macro_f1"] >= fixed["raw_validation_macro_f1"]
+    # Frequency groups: 5 groups covering every class and every test sample, most frequent first.
+    groups = fixed["test_frequency_buckets"]
+    assert [g["bucket"] for g in groups] == [1, 2, 3, 4, 5] and sum(g["classes"] for g in groups) == 30
+    for name in ("raw", "head"):
+        assert sum(g[f"{name}_predicted_share"] for g in groups) == pytest.approx(1.0)
+    assert sum(g["true_share"] for g in groups) == pytest.approx(1.0)
+    # The synthetic head is biased towards the frequent classes (group 1); the fix reduces that bias.
+    assert groups[0]["raw_predicted_share"] > groups[0]["true_share"]
+    assert groups[0]["head_predicted_share"] < groups[0]["raw_predicted_share"]
+
+
+def test_frequency_buckets_written_per_run(tmp_path):
+    root = tmp_path / "batch"
+    group = {"classes": 36, "true_share": 0.2, "raw_predicted_share": 0.3, "head_predicted_share": 0.21,
+             "raw_macro_f1": 0.4, "head_macro_f1": 0.45}
+
+    def execute(root, protocol, backbone, method):
+        (root / "work" / table.key_of(protocol, backbone, method)).mkdir(parents=True, exist_ok=True)
+        result = fake_result(protocol, backbone, method)
+        if method == "upcl":
+            result["test_frequency_buckets"] = [{"bucket": b, **group} for b in range(1, 6)]
+        return result
+
+    table.run_batch(root, execute=execute, prepare=lambda *args: None)
+    with (root / "frequency_buckets.csv").open() as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 2 * 3 * 5 and {r["method"] for r in rows} == {"upcl"}
+    assert tuple(rows[0]) == table.BUCKET_FIELDS and float(rows[0]["raw_predicted_share"]) == 0.3
 
 
 def test_build_source_rejects_misaligned_members():

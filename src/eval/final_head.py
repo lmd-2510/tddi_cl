@@ -162,6 +162,35 @@ def merging_source(output: Path, member_args: list, device: str, name: str = "ru
 # --------------------------------------------------------------------------- selection
 
 
+FREQUENCY_BUCKETS = 5
+
+
+def frequency_buckets(source: hs.Source, labels: np.ndarray, predictions: dict[str, np.ndarray],
+                      buckets: int = FREQUENCY_BUCKETS) -> list[dict]:
+    """Test prediction share and Macro-F1 per class-frequency group (1 = most frequent classes).
+
+    Classes are ordered by the members' mean train-fold prior and split into equal-size groups.
+    ``predicted_share / true_share`` far above 1 for the rare groups means the head over-predicts
+    rare classes (over-correction); far below 1 means it favours frequent classes.
+    """
+
+    classes = len(source.class_ids)
+    prior = np.mean([member.log_prior for member in source.members["test"]], axis=0)
+    order = np.argsort(-prior, kind="stable")
+    total = len(labels)
+    true_count = np.bincount(labels, minlength=classes)
+    stats = {name: (np.bincount(pred, minlength=classes), hs.per_class_f1(labels, pred, classes))
+             for name, pred in predictions.items()}
+    rows = []
+    for index, group in enumerate(np.array_split(order, buckets), start=1):
+        row = {"bucket": index, "classes": int(len(group)), "true_share": float(true_count[group].sum() / total)}
+        for name, (count, f1) in stats.items():
+            row[f"{name}_predicted_share"] = float(count[group].sum() / total)
+            row[f"{name}_macro_f1"] = float(f1[group].mean())
+        rows.append(row)
+    return rows
+
+
 def select(source: hs.Source) -> dict:
     """Raw scores, the validation-chosen (tau_norm, tau_la) and the test score there."""
 
@@ -175,7 +204,8 @@ def select(source: hs.Source) -> dict:
         curve.append((params, score))
     best = max(range(len(curve)), key=lambda i: (curve[i][1], -sum(curve[i][0].values()), -i))
     params, validation = curve[best]
-    scores = hs.per_class_f1(labels["test"], hs.predict(source, "test", params), classes)
+    head_predictions = hs.predict(source, "test", params)
+    scores = hs.per_class_f1(labels["test"], head_predictions, classes)
     new = source.class_task == FINAL_TASK
     result = {
         "head_method": METHOD,
@@ -183,6 +213,8 @@ def select(source: hs.Source) -> dict:
         "raw_validation_macro_f1": raw["validation"], "raw_test_macro_f1": raw["test"],
         "head_validation_macro_f1": float(validation), "head_test_macro_f1": float(scores.mean()),
         "head_test_new_task_f1": float(scores[new].mean()), "head_test_old_tasks_f1": float(scores[~new].mean()),
+        "test_frequency_buckets": frequency_buckets(
+            source, labels["test"], {"raw": hs.predict(source, "test", {}), "head": head_predictions}),
     }
     _log(f"{source.name}: tau_norm={result['tau_norm']} tau_la={result['tau_la']} "
          f"raw_test={raw['test']:.6f} head_test={result['head_test_macro_f1']:.6f}")

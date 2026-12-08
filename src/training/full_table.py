@@ -224,6 +224,11 @@ CSV_FIELDS = ("protocol", "backbone", "method", "head_test_macro_f1", "raw_test_
               "raw_validation_macro_f1", "head_test_new_task_f1", "head_test_old_tasks_f1", "raw_check_abs_difference")
 
 
+# Test prediction share / Macro-F1 per class-frequency group (1 = most frequent), raw head and new head.
+BUCKET_FIELDS = ("protocol", "backbone", "method", "bucket", "classes", "true_share", "raw_predicted_share",
+                 "head_predicted_share", "raw_macro_f1", "head_macro_f1")
+
+
 def render_results(root, state):
     stream = io.StringIO(newline="")
     writer = csv.DictWriter(stream, fieldnames=CSV_FIELDS)
@@ -258,11 +263,19 @@ def render_results(root, state):
         })
     atomic_text(root / "macro_f1.csv", stream.getvalue())
     atomic_text(root / "MACRO_F1_NEW_HEAD.md", "\n".join(lines) + "\n")
+    buckets = io.StringIO(newline="")
+    bucket_writer = csv.DictWriter(buckets, fieldnames=BUCKET_FIELDS, extrasaction="ignore")
+    bucket_writer.writeheader()
+    for protocol, backbone, method in COMBOS:
+        result = state["results"].get(key_of(protocol, backbone, method))
+        for row in (result or {}).get("test_frequency_buckets", []):
+            bucket_writer.writerow({"protocol": protocol, "backbone": backbone, "method": method, **row})
+    atomic_text(root / "frequency_buckets.csv", buckets.getvalue())
     archive = root / "full_table_review.zip"
     temporary = archive.with_name(f".{archive.name}.{uuid.uuid4().hex}.tmp")
     try:
         with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
-            for name in ("MACRO_F1_NEW_HEAD.md", "macro_f1.csv", "state.json"):
+            for name in ("MACRO_F1_NEW_HEAD.md", "macro_f1.csv", "frequency_buckets.csv", "state.json"):
                 if (root / name).is_file():
                     zipped.write(root / name, name)
         os.replace(temporary, archive)
