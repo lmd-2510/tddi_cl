@@ -19,3 +19,4 @@ __pycache__/
 .venv/
 reference/
 *.docx
+study_assets/drug_descriptor_table/
