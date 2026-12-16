@@ -54,6 +54,7 @@ PROXY_SEED = 20261215
 BASELINE = {"head_to_tail": 0.555855, "shuffled": 0.311499}
 
 _PROXY = None        # the running member's proxy inputs, set by the patched run_member
+_ACTIVE = {}         # this invocation's settings; forwarded to the training subprocess (see execute_protocol)
 _CLAMPS = {"fired": 0, "total": 0, "max_ratio": 0.0}
 _ORIGINALS = {}      # rcm's untouched primitives, captured once
 
@@ -156,13 +157,25 @@ def plan(args=None):
 # --------------------------------------------------------------------------- batch
 
 
+def forwarded_flags():
+    """The CLI settings of this invocation, for the training subprocess (it re-installs the patches).
+
+    Without this the subprocess would train with the defaults and ignore e.g. ``--tau -1``.
+    """
+
+    active = {**settings(), **_ACTIVE}
+    tau = -1.0 if active["tau"] is None else active["tau"]
+    return ["--gamma", str(active["gamma"]), "--tau", str(tau),
+            "--proxy-pairs", str(active["proxy_pairs"]), "--proxy-seed", str(active["proxy_seed"])]
+
+
 def execute_protocol(root, protocol):
     """One protocol in its own process, so the patches apply to the training subprocess too."""
 
     home = Path(root) / "work" / protocol
     if not (home / "result.json").exists():
         run_process([sys.executable, str(Path(__file__).resolve()), "_protocol", "--root", str(root),
-                     "--protocol", protocol], home / "monitor/main.log")
+                     "--protocol", protocol, *forwarded_flags()], home / "monitor/main.log")
     result = read_json(home / "result.json")
     if result.get("protocol") != protocol or result.get("task_id") != rcm.FINAL_TASK:
         raise ValueError("RCM2 result identity mismatch.")
@@ -219,6 +232,7 @@ def main(argv=None):
     root = args.root.resolve()
     if root == rcm.DEFAULT_ROOT.resolve():
         parser.error("--root must differ from the baseline RCM root")
+    _ACTIVE.update(settings(args))
     install(gamma=args.gamma, tau=args.tau, proxy_pairs=args.proxy_pairs, proxy_seed=args.proxy_seed)
 
     if args.action == "status":

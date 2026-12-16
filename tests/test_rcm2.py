@@ -188,3 +188,25 @@ def test_tiny_two_branch_run_with_proxy_and_clamp(data, tiny, monkeypatch):
     records = result["diagnostics"]["0"]
     assert [r["task_id"] for r in records] == list(range(8))
     assert all(max(r["retained_update_ratio"].values()) > 0 for r in records[1:])
+
+
+def test_execute_protocol_forwards_this_invocations_settings_to_the_subprocess(tmp_path, monkeypatch):
+    """--tau -1 must reach the training subprocess, which re-installs the patches from its own CLI."""
+
+    import json
+
+    calls = []
+
+    def fake_run(command, log):
+        calls.append(command)
+        home = tmp_path / "work" / "shuffled"
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "result.json").write_text(json.dumps({"protocol": "shuffled", "task_id": rcm.FINAL_TASK}))
+
+    monkeypatch.setattr(rcm2, "run_process", fake_run)
+    monkeypatch.setattr(rcm2, "_ACTIVE", {"gamma": 1.0, "tau": None, "proxy_pairs": 123, "proxy_seed": 7})
+    rcm2.execute_protocol(tmp_path, "shuffled")
+    command = calls[0]
+    assert command[command.index("--tau") + 1] == "-1.0"
+    assert command[command.index("--proxy-pairs") + 1] == "123"
+    assert command[command.index("--gamma") + 1] == "1.0"
