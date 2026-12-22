@@ -210,3 +210,14 @@ def test_execute_protocol_forwards_this_invocations_settings_to_the_subprocess(t
     assert command[command.index("--tau") + 1] == "-1.0"
     assert command[command.index("--proxy-pairs") + 1] == "123"
     assert command[command.index("--gamma") + 1] == "1.0"
+
+
+def test_a_descriptor_table_built_from_the_test_split_is_refused(tmp_path):
+    import json
+
+    assert rcm2.assert_no_test_drugs(tmp_path) is None            # no manifest: build_proxy_pairs reports it
+    (tmp_path / "manifest.json").write_text(json.dumps({"splits": ["train", "validation"]}))
+    assert rcm2.assert_no_test_drugs(tmp_path) is None
+    (tmp_path / "manifest.json").write_text(json.dumps({"splits": ["train", "validation", "test"]}))
+    with pytest.raises(RuntimeError, match="test split"):
+        rcm2.assert_no_test_drugs(tmp_path)

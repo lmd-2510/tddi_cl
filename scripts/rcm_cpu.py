@@ -9,6 +9,9 @@ own root (default ``outputs/rcm_cpu/<protocol>``), separate from the GPU run's `
     python scripts/rcm_cpu.py --protocol shuffled --member 0
     # after the three members are done: ensembles + new head for the 4 branches, RCM_RESULTS.md
     python scripts/rcm_cpu.py --protocol shuffled --aggregate
+
+``--balanced`` runs RCM-B (class-balanced input Gram, ``src/training/rcm_balanced.py``) instead of RCM, in
+``outputs/rcm_balanced_cpu/<protocol>``; pass it to every member job and to the aggregate job.
 """
 from __future__ import annotations
 
@@ -59,7 +62,9 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--member", type=int, choices=(0, 1, 2), help="train one member's chain")
     mode.add_argument("--aggregate", action="store_true", help="ensemble + head once all members are done")
-    parser.add_argument("--root", type=Path, default=None, help="default: outputs/rcm_cpu/<protocol>")
+    parser.add_argument("--balanced", action="store_true", help="RCM-B: class-balanced Gram (own default root)")
+    parser.add_argument("--root", type=Path, default=None,
+                        help="default: outputs/rcm_cpu/<protocol> (outputs/rcm_balanced_cpu/<protocol> with --balanced)")
     parser.add_argument("--threads", type=int, default=int(os.environ.get("SLURM_CPUS_PER_TASK", "0")) or None)
     args = parser.parse_args(argv)
     _cpu_setup(args.threads)
@@ -69,9 +74,16 @@ def main(argv=None):
 
     if args.threads:
         torch.set_num_threads(args.threads)
-    root = (args.root or PROJECT_ROOT / "outputs/rcm_cpu" / args.protocol).resolve()
+    base = "outputs/rcm_balanced_cpu" if args.balanced else "outputs/rcm_cpu"
+    root = (args.root or PROJECT_ROOT / base / args.protocol).resolve()
     if root == rcm.DEFAULT_ROOT.resolve():
         parser.error("--root must differ from the GPU run's root")
+    plan = rcm.plan
+    if args.balanced:
+        from src.training import rcm_balanced
+
+        rcm_balanced.install()
+        plan = rcm_balanced.plan
     original = rcm.table.config_overrides
     rcm.table.config_overrides = lambda method, output: {**original(method, output), "device": "cpu"}
 
@@ -95,7 +107,7 @@ def main(argv=None):
         raise SystemExit(f"Members {missing} are not complete yet; aggregate after all three member jobs finish.")
     rcm.run_protocol(root, args.protocol)
     result = rcm.read_json(root / "work" / args.protocol / "result.json")
-    state = {"plan": rcm.plan(), "results": {args.protocol: result}, "status": "complete", "device": "cpu"}
+    state = {"plan": plan(), "results": {args.protocol: result}, "status": "complete", "device": "cpu"}
     rcm.write_json(root / "state.json", state)
     rcm.render_results(root, state)
     for branch in rcm.BRANCHES:

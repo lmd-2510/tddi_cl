@@ -63,6 +63,19 @@ def _log(message):
     print(f"[RCM2] {message}", flush=True)
 
 
+def assert_no_test_drugs(table=DESCRIPTOR_TABLE):
+    """Refuse a descriptor table built from the test split (unlabeled, but still test inputs).
+
+    A missing manifest is left to ``build_proxy_pairs``, which reports it.
+    """
+
+    path = Path(table) / "manifest.json"
+    if path.is_file() and "test" in read_json(path).get("splits", []):
+        raise RuntimeError(
+            f"{table} was built with the test split; rebuild it from train+validation: "
+            "python scripts/build_drug_descriptor_table.py --force")
+
+
 def settings(args=None):
     if args is None:
         return {"gamma": GAMMA, "tau": TAU, "proxy_pairs": PROXY_PAIRS, "proxy_seed": PROXY_SEED}
@@ -117,6 +130,7 @@ def install(gamma=GAMMA, tau=TAU, proxy_pairs=PROXY_PAIRS, proxy_seed=PROXY_SEED
         global _PROXY
         if gamma == 0:
             return base_run_member(args, engine=engine, output=output)
+        assert_no_test_drugs(table)
         columns = load_feature_columns(args.feature_cols)
         _PROXY, drugs = build_proxy_pairs(table, columns, args.fold_preprocessing,
                                           count=proxy_pairs, seed=proxy_seed + 1000 * int(args.member_id))
@@ -193,6 +207,7 @@ def check(root, args):
         raise RuntimeError("CUDA unavailable")
     if not (DESCRIPTOR_TABLE / "manifest.json").is_file():
         raise RuntimeError(f"Missing {DESCRIPTOR_TABLE}; run scripts/build_drug_descriptor_table.py first")
+    assert_no_test_drugs()
     for protocol in rcm.PROTOCOLS:
         rcm.prepare_protocol(root, protocol)
         output = root / "work" / protocol / "output"

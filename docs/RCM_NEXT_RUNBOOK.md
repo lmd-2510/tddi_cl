@@ -35,12 +35,18 @@ bash scripts/run_rcm_opcm.sh status    # / follow
 `check` prints how long one projection takes on that GPU. Cost per run = 3 layers x 7 boundaries x 3 members x 2
 protocols = 126 projections on top of the training.
 
+## Descriptor table: train + validation only
+
+The table behind the proxy pairs is built from the train and validation splits only. An earlier build also read the test
+split: 19 of the 2862 test drugs appear nowhere else, so their (unlabeled) descriptors entered the proxy covariance of the
+first RCM2 run. `run_rcm2.sh` now rebuilds such a table automatically and `rcm2.py` refuses one that lists `test`.
+
 ## Proxy (on ydang)
 
 ```bash
 cd /mnt/beegfs/ydang/ddi-cil/tddi_cl && source .venv/bin/activate
 GIT_TERMINAL_PROMPT=0 git -c credential.helper= pull
-bash scripts/run_rcm2_proxy.sh table      # builds the drug descriptor table once (minutes, CPU)
+bash scripts/run_rcm2_proxy.sh table      # builds the drug descriptor table once (minutes, CPU); a table built with the test split is rebuilt
 bash scripts/run_rcm2_proxy.sh check      # needs a GPU: use an allocation or run it inside the job
 sbatch -p gpu --gres=gpu:1 -c 16 --mem=128G --time=2-00:00:00 -J rcm2-proxy -o outputs/rcm2_proxy_%j.log \
   --wrap "cd /mnt/beegfs/ydang/ddi-cil/tddi_cl && bash scripts/run_rcm2_proxy.sh run"

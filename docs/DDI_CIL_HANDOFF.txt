@@ -1,0 +1,135 @@
+DDI-CIL | BÀN GIAO NGHIÊN CỨU | 18/12/2026
+Đối chiếu nhánh main tại 2da6933, các sửa đổi cục bộ và 8 ZIP từ server.
+
+ĐỌC NHANH
+Mục tiêu là cải thiện Macro-F1 khi một model học dần 178 loại tương tác thuốc. Trọng tâm hiện tại là continual model merging trên TDDI, đặc biệt khả năng giữ lớp cũ khi thay đổi thứ tự task. Đã có bảng chính 54/54 run, nghiên cứu head trên DDINet, RCM và RCM2 trên TDDI. Nhánh OUR dùng phép chiếu giới hạn trên DDINet là thử nghiệm trước đây. R-OPCM và Proxy bỏ giới hạn bước đã có điểm từ 2 ZIP nhận ngày 22/12/2026 (xem mục 9), không có trong 8 ZIP ban đầu.
+
+Kết luận có thể dùng ngay
+- Trong bảng 9 method, ER dẫn đầu 5/6 cột. OPCM dẫn đầu TDDI head-to-tail. Điểm cao nhất là ER trên MFP-Siamese shuffled, 0.675931.
+- RCM gốc thắng các nhánh phụ của nó trên cả hai protocol. RCM2 nâng điểm head-to-tail nhưng suy giảm nhiều trên shuffled. Kết quả RCM2 đầu tiên chỉ dùng để chẩn đoán do có descriptor từ test.
+- Mới có experiment seed 0. Ba member là ba fold của cùng một thí nghiệm. Chưa có ước lượng biến thiên giữa các seed.
+
+1. CÁCH ĐỌC MỘT RUN
+Đầu vào là một cặp thuốc, đầu ra là một trong các loại tương tác. Task 0 có 38 lớp, mỗi task 1–7 thêm 20 lớp. Fixed head gồm 178 vị trí. Sau task t, dự đoán trên tất cả lớp đã thấy mà không có task ID thật (CIL). Nếu giới hạn lựa chọn theo task ID thật (TIL), điểm chỉ có giá trị chẩn đoán.
+
+Head-to-tail xếp lớp theo tần suất train giảm dần. Shuffled xáo danh sách lớp bằng seed 0 trước khi chia. Dữ liệu vào là data/{train,validation,test}_extracted.parquet. Train và validation tạo development pool, chia stratified 3-fold seed 42. Mỗi member giữ một fold validation và học trên hai fold còn lại. Test gốc dành cho đánh giá. Lịch lớp nằm trong study_assets/task_protocols/, schema trong study_assets/data_schema/. Fold, preprocessing, cache và các file lớn cần kiểm tra trên máy train.
+
+Model merging gộp trọng số trong từng member. Offline ensemble lấy trung bình xác suất ba member trên cùng mẫu, chọn lớp cao nhất rồi tính Macro-F1. Chỉ tiêu chính là test Macro-F1 trên 178 lớp sau task 7, coverage 100%. Phân biệt điểm raw của cùng run với điểm sau hiệu chỉnh và với run lịch sử dùng khởi tạo khác.
+
+2. BACKBONE VÀ METHOD
+- TDDI nhận 3.780 đặc trưng QSAR. Scaler được fit trên train task 0 từng member rồi đóng băng. DDINet nối hai Morgan fingerprint 1.024 chiều, hidden cuối 128, riêng UPCL dùng 256 cho 178 prototype trực giao. MFP-Siamese dùng Morgan 2.048 bit mỗi thuốc, shared encoder 2.048 → 512 → 256, sau đó nối hai biểu diễn. Hai backbone fingerprint dùng raw_identity và cache riêng.
+- CL gồm EWC (Fisher), A-GEM (ràng buộc gradient theo memory), ER (uniform reservoir, replay và CE), IDER (adapter và tính idempotent), UPCL (prototype và contrastive loss). README còn mô tả CB-Replay và head mở rộng của giai đoạn trước.
+- Task Arithmetic và TIES dùng expert task 0 làm base cho các expert độc lập. OPCM ghép tuần tự bằng phép chiếu SVD. MagMax fine-tune tuần tự và chọn cập nhật lớn nhất theo trị tuyệt đối ở từng tham số. Batch 54 run dùng task-0 base cho cả OPCM và MagMax. Bảng cũ dùng khởi tạo trước task 0 cho hai method này. Khi đánh giá hiệu quả head, so hai điểm trong cùng run.
+- Với merging, mỗi expert sở hữu hàng classifier cho các lớp của task mình. Phần merge chính xử lý các tham số backbone đủ điều kiện. Chính sách BatchNorm tùy backbone.
+
+3. BẢNG CHÍNH ĐÃ HIỆU CHỈNH HEAD
+Nguồn full_table_review.zip, macro_f1.csv, cột head_test_macro_f1. Các điểm dưới đây nằm trong khoảng 0–1.
+
+                        Head-to-tail                  Shuffled seed 0
+Method               TDDI    DDINet      MFP        TDDI     DDINet      MFP
+EWC                0.377209  0.223509  0.409632   0.015721  0.028476  0.079360
+A-GEM              0.387369  0.256433  0.431913   0.201324  0.063920  0.094755
+ER                 0.500563  0.521134  0.653147   0.492372  0.609275  0.675931
+IDER               0.376521  0.301342  0.387734   0.481552  0.530032  0.546832
+UPCL               0.219061  0.284112  0.332705   0.249742  0.276062  0.242002
+Task Arithmetic    0.501251  0.382147  0.495779   0.018655  0.003425  0.029304
+TIES               0.540206  0.380170  0.482579   0.048721  0.003245  0.026392
+OPCM               0.590216  0.421268  0.517940   0.043281  0.003315  0.116915
+MagMax             0.521785  0.380694  0.456251   0.243413  0.010137  0.075186
+
+Head mới là bước hiệu chỉnh logit ở task 7 sau train. Chọn riêng (tau_norm, tau_la) cho mỗi run trên validation out-of-fold theo Macro-F1, lưới 0..2 bước 0.1. Khi tau_norm > 0, bỏ bias rồi chia logit cho norm hàng weight lũy thừa tau_norm. Sau đó trừ tau_la nhân log tần suất tương đối của lớp ở train fold. (0,0) giữ logit gốc. 31 ô tăng điểm test, 21 giữ nguyên, 2 giảm. Không chọn tham số theo test.
+
+4. VÌ SAO NGHIÊN CỨU HEAD?
+Chẩn đoán DDINet head-to-tail cho thấy OPCM-task0 đạt 0.8647 khi biết task ID nhưng chỉ đạt 0.2024 khi phải chọn trong 178 lớp, với khoảng 99.89% dự đoán rơi vào task 0. Điều này gợi ý sự cạnh tranh giữa lớp của các task là một nút thắt. Batch chính sau hiệu chỉnh đưa OPCM lên 0.421268, MagMax từ 0.276163 lên 0.380694, ER giữ 0.521134.
+
+Thử bias từng lớp có chênh lệch lớn giữa điểm fit và cross-validation. Linear probe cân bằng trên feature OPCM đạt 0.5104 nhưng cần train data của mọi task. Các kết quả oracle này chỉ dùng để đánh giá chất lượng biểu diễn. Xem docs/HEAD_STUDY_REPORT.md. 5 ZIP chẩn đoán gồm diagnostic_{wave1,head_logits,features}_ddinet_head_to_tail_seed0_review.zip, head_study_review.zip và head_calibration_review.zip.
+
+5. RCM VÀ RCM2 TRÊN TDDI
+Trong từng fold, task 0 học từ khởi tạo chung. Từ task 1, expert E_t tiếp tục học từ model đã merge M_(t-1). Sau khi học, ghép các lớp Linear, giữ hàng head cũ và thêm hàng của task mới. Model chính sau merge mới được truyền sang task tiếp theo.
+
+RCM dùng W_mới = W_cũ + (W_expert - W_cũ) C (S + C + λI)^(-1).
+C là Gram đầu vào của task hiện tại đã chuẩn hóa trace. S tích lũy Gram của các task cũ đo trên model sau merge từng bước. Bias được ghép vào ma trận Linear. λ = 0.001 × trace(S+C)/d. LayerNorm dùng trung bình chạy. RCM2 trộn thêm Gram của 30.000 cặp thuốc mô phỏng không nhãn (gamma=1), giới hạn norm bước merge bằng norm cập nhật expert (tau=1). Tau này độc lập với hai tham số hiệu chỉnh head.
+
+Nguồn xác định bằng plan.kind trong state.json và rcm_results.csv. Cả hai ZIP đều dùng nhãn nhánh chính là rcm.
+  rcm_review_full.zip = RCM gốc, rcm_tddi_two_runs_v1
+  rcm_review.zip      = RCM2 sơ bộ, rcm2_proxy_covariance_bounded_step_v1
+
+Sau hiệu chỉnh         Head-to-tail   Shuffled
+RCM chính                 0.555855    0.311499
+  Expert hiện tại         0.538954    0.163562
+  Trung bình 1/(t+1)      0.535043    0.292566
+  Fisher đường chéo       0.534804    0.293418
+RCM2 chính                0.615121    0.071212
+  Expert hiện tại         0.606007    0.036605
+  Trung bình 1/(t+1)      0.618837    0.072176
+  Fisher đường chéo       0.608677    0.085145
+
+Các nhánh phụ dùng lại expert của chuỗi chính để đo tại từng bước và không truyền model sang bước sau. Điểm raw của RCM chính là 0.331010 / 0.279898 và RCM2 chính là 0.200674 / 0.071212. Trên head-to-tail, RCM2 tăng sau hiệu chỉnh nhưng vẫn kém nhánh trung bình cùng chuỗi. Trên shuffled, RCM2 giảm mạnh ngay cả ở raw. Hai cơ chế proxy và giới hạn bước cùng thay đổi nên chưa thể quy nguyên nhân cho một cơ chế.
+
+6. TÌNH TRẠNG CODE VÀ VIỆC CẦN KIỂM CHỨNG
+- Theo docs/RCM_NEXT_RUNBOOK.md, bảng descriptor lần đầu của RCM2 có cả dữ liệu test, gồm 19 thuốc chỉ xuất hiện ở test. Không dùng nhãn test nhưng có sử dụng đầu vào test. Đánh dấu cả chuỗi RCM2 là sơ bộ. Bản sửa cục bộ mặc định dùng train + validation và chặn manifest liệt kê test. Khi đối chiếu, phần sửa này chưa nằm trong commit 2da6933. Cần kiểm tra máy train đã nhận sửa đổi và dùng đúng bảng.
+- Muốn tách ảnh hưởng của giới hạn bước, so RCM2 bật/tắt giới hạn với cùng bảng train + validation, cùng seed và số cặp proxy. Dùng thư mục mới để tránh dùng lại state của RCM2 cũ. Nếu yêu cầu CIL nghiêm ngặt theo thời gian, cần làm rõ quyền truy cập danh mục thuốc không nhãn của toàn development pool từ đầu.
+- R-OPCM giữ cách khởi động từ model đã merge, thay covariance bằng chiếu SVD cập nhật expert theo độ lệch lịch sử so với khởi tạo trước task 0. Proxy giữ gamma=1 và tắt giới hạn bằng --tau -1. Kiểm tra plan.kind và cấu hình thực tế khi nhận ZIP tiếp theo vì tên ZIP có thể trùng.
+
+7. ĐIỂM VÀO TRONG REPO
+  docs/MACRO_F1_METHOD_BACKBONE_COMPARISON.md   bảng chính, raw cùng run, bảng lịch sử và RCM
+  docs/RCM2_RUNBOOK.md, docs/RCM_NEXT_RUNBOOK.md   thiết kế, cách chạy, giới hạn dữ liệu
+  src/training/train_cil.py, fold_training.py, class_incremental_policy.py   CIL và policy
+  src/training/model_merging_training.py         lịch expert và merge
+  src/training/full_table.py, src/eval/final_head.py, src/eval/head_study.py   54 run và head
+  src/training/{rcm,rcm2,rcm_opcm}.py            các chuỗi mới
+
+Lệnh kiểm tra từ gốc repo Linux đã có dữ liệu, môi trường và tài nguyên phù hợp
+  source .venv/bin/activate
+  bash scripts/run_full_table.sh status
+  bash scripts/run_rcm.sh status
+  bash scripts/run_rcm2.sh status
+  bash scripts/run_rcm_opcm.sh check
+  bash scripts/run_rcm2_proxy.sh check
+
+8. BỔ SUNG 18/12/2026 (phiên làm việc báo cáo)
+- Báo cáo Word đã tạo: docs/BAO_CAO_TIEN_DO_TUAN.docx (chưa commit, chưa xem bản dựng trang vì máy không có LibreOffice). Bộ tạo file bằng python-docx nằm ở thư mục scratchpad của phiên, có thể dựng lại.
+- Cần sửa trong báo cáo (đã thống nhất, chưa làm): mục 3.1 và 3.3 không nên viết "restart là yếu tố chính". Cách đúng:
+  * Mọi nhánh của RCM đều dùng chung expert E_t huấn luyện từ M_(t-1), nên chưa có nhánh nào tách riêng tác dụng của restart.
+  * MagMax cũng fine-tune tuần tự nhưng từ checkpoint chưa trộn theta_(t-1); bước trộn chỉ tạo mô hình để đánh giá, không quay lại chuỗi huấn luyện. RCM đi tiếp từ model đã trộn M_(t-1). Đây mới là điểm riêng.
+  * Bằng chứng: nomerge 0.164 -> avg 0.293 -> RCM 0.311 ở shuffled; luật hiệp phương sai chỉ thêm 0.018 (dưới ngưỡng nhiễu 0.02).
+  * Đổi nhãn nomerge thành "E_t chấm điểm trực tiếp, không trộn" (không phải chuỗi tuần tự riêng).
+- Ba số trong báo cáo cần đối chiếu với CSV: F1 task cũ/mới của MagMax shuffled (0.257/0.133), khoảng tăng OPCM/MagMax so với bảng cũ, tỉ lệ khuếch đại lớp đầu theo task (rcm_h1.csv).
+- Ý nghĩa cặp thuốc ảo: C_t chỉ từ một task thì thưa và nhiễu (3780 chiều, lambda_rel nhỏ) nên nghịch đảo khuếch đại lớp đầu 15-33 lần; C_proxy phủ rộng hơn, không cần nhãn. Thực tế RCM2 chưa giảm khuếch đại (vẫn 20-30 lần); proxy có thể làm loãng hướng task mới cần. Lần chạy proxy sẽ quyết định.
+- Việc đã chờ ở bản 18/12: user chạy R-OPCM rồi proxy và gửi lại hai rcm_review.zip. Đã nhận ngày 22/12/2026, kết quả ở mục 9.
+
+Ưu tiên của chủ repo là Macro-F1, chỉ chạy test liên quan, báo trước thay đổi ảnh hưởng run cũ. Giữ đúng phiên bản code và frozen contract khi resume. Cập nhật bảng so sánh chung khi nhận ZIP, lưu checkpoint và dữ liệu nặng trên máy train. Các điểm trong tài liệu lấy từ file đã gửi, trạng thái job hiện tại cần xác minh trên server.
+
+9. BỔ SUNG 22/12/2026: KẾT QUẢ R-OPCM VÀ PROXY
+Nguồn: rcm_review_opcm.zip (plan.kind = rcm_opcm_restart_svd_projection_v1) và rcm_review_proxy.zip (plan.kind = rcm2_proxy_covariance_bounded_step_v1, gamma=1, tau=null tức không clamp, 30.000 cặp proxy). Seed 0, TDDI, 3 member, head tau-norm + logit adjustment chọn trên validation out-of-fold như bảng 54 run. Chưa kiểm tra trong ZIP proxy dùng bảng descriptor nào (có hay không có test); cần xem manifest.json trên server.
+
+Các phương pháp RCM đã chạy (điểm test Macro-F1 sau hiệu chỉnh head, task 7, 178 lớp)
+Phương pháp          Cách merge lớp Linear                                         Head-to-tail   Shuffled
+RCM gốc              W_cũ + (W_E - W_cũ) C (S+C+lambda I)^-1                       0.555855       0.311499
+RCM2 (proxy+clamp)   như RCM, C trộn Gram 30.000 cặp proxy (gamma=1), co bước      0.615121       0.071212
+                     để |giữ lại| <= 1 x |expert| mỗi lớp (tau=1)
+Proxy (không clamp)  như RCM2 nhưng tắt clamp (tau=-1)                             0.536594       0.301803
+R-OPCM               chiếu SVD kiểu OPCM lên cập nhật so với W_(t-1) - W_init,     0.501816       0.035641
+                     không covariance, không proxy, không clamp
+Bar: head-to-tail > OPCM 0.590216, shuffled >= MagMax 0.243413. Không cấu hình nào đạt cả hai.
+Điểm raw (head-to-tail / shuffled): RCM 0.331010 / 0.279898, RCM2 0.200674 / 0.071212, Proxy 0.310503 / 0.250709, R-OPCM 0.313261 / 0.028660.
+
+Nhánh phụ trên cùng expert của chuỗi chính (head sau hiệu chỉnh, head-to-tail / shuffled)
+Nhánh                 Proxy               R-OPCM
+No merge (E_t)        0.518415 / 0.141296 0.493969 / 0.060010
+Trung bình 1/(t+1)    0.523769 / 0.299808 0.478249 / 0.046709
+Fisher đường chéo     0.513188 / 0.281992 0.478689 / 0.037824
+
+Nhận xét
+- R-OPCM thất bại: shuffled 0.036 sát OPCM (0.043); từ task 1 trở đi chỉ còn khoảng 0.03. Phần cập nhật giữ lại ở lớp đầu khoảng 0.95 so với expert (rcm_h1.csv, retained_layer_first), tức phép chiếu gần như không lọc. Cả nhánh nomerge cũng sụp (0.060), nên chuỗi chính đã hỏng, không chỉ bước merge cuối. Đóng hướng này, ghi như kết quả âm.
+- Proxy không clamp ngang RCM gốc (kém 0.019 và 0.010, quanh ngưỡng nhiễu 0.02 của seed đơn). Proxy không giảm khuếch đại: retained_layer_first vẫn khoảng 28-30 qua các task. Merge thắng nomerge rõ ở shuffled (0.302 so với 0.141).
+- Clamp là yếu tố làm điểm đổi mạnh nhất: giúp head-to-tail (0.537 lên 0.615), hại shuffled (0.302 xuống 0.071). Chưa tách được tác dụng này khỏi bảng descriptor có test của lần chạy RCM2 đầu (19 thuốc chỉ ở test), nhưng chênh lệch lớn đến mức khó do riêng 19 thuốc đó.
+- Hai quan sát cần thận trọng khi diễn giải: (a) khuếch đại 15-33 lần của RCM đi kèm điểm tốt ở shuffled, còn khi clamp ép về <=1 thì shuffled sụp, nên chưa chứng minh được khuếch đại là xấu; (b) các nhánh phụ chỉ thay bước merge cuối trên expert của chuỗi RCM, nên không chứng minh chuỗi trung bình thuần cũng đạt 0.29-0.30.
+- Hiệu chỉnh head vẫn là đòn bẩy lớn nhất: RCM gốc head-to-tail raw 0.331 lên 0.556 sau hiệu chỉnh.
+
+Việc tiếp theo đã bàn (chưa chạy)
+- Chạy chuỗi chính dùng average_merge (restart từ model đã trung bình, Linear cũng 1/(t+1)) để tách đóng góp của luật covariance. Hàm sẵn trong src/training/rcm.py.
+- Ý tưởng thêm vào RCM không cần tune: hiệp phương sai cân bằng theo lớp (mỗi lớp trong task đóng góp Gram bằng nhau, hợp với Macro-F1). Ý phụ: căn lại hàng head task mới sau merge, nhưng F1 task mới của RCM (0.401) đã cao hơn nomerge (0.366) nên ưu tiên thấp.
+- Đã quyết định không chỉnh lambda để lấy điểm cao (tương đương chọn cấu hình trên validation) và bỏ chạy sạch lại RCM2 chỉ vì bảng descriptor; chỉ chạy lại nếu một số RCM2 được đưa vào bài.
+- Seed thêm chỉ chạy khi một cấu hình đạt cả hai bar với biên trên 0.02 và bảng descriptor sạch (train + validation); khi đó chạy 2 seed cho cấu hình đó và các đối chứng gần nhất (RCM gốc, nhánh trung bình, OPCM, MagMax). Nếu không có cấu hình nào đạt, không chạy seed và trình bày như chẩn đoán seed 0.
+- Chưa cập nhật docs/MACRO_F1_METHOD_BACKBONE_COMPARISON.md với hai kết quả mới.

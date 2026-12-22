@@ -112,6 +112,29 @@ Metric là **Final Macro-F1 của offline ensemble ba member tại task 7**, tr�
 - Việc chọn τ đã khóa theo cách hiện tại để so sánh head công bằng giữa các method. Chọn lại siêu tham số trên validation sẽ làm sau.
 - UPCL–DDINet dùng hidden cuối 256 chiều. Các run DDINet còn lại dùng hidden cuối 128 chiều.
 
+Đối chiếu ngày 18/12/2026 với `full_table_review.zip` cho thấy cả 54 điểm sau hiệu chỉnh và 54 điểm raw khớp với `macro_f1.csv` khi làm tròn sáu chữ số. Trong cùng 54 run, hiệu chỉnh tăng điểm test ở 31 ô, 21 ô giữ nguyên và 2 ô giảm. ER dẫn đầu 5/6 cột. OPCM dẫn đầu trên TDDI head-to-tail.
+
+## Thí nghiệm bổ sung trên TDDI · RCM và RCM2
+
+Mỗi thí nghiệm chạy cả hai protocol với seed 0, fold seed 42 và cùng quy trình chọn head như bảng chính. Các cột dưới đây là test Macro-F1 ensemble tại task 7. Mỗi nhóm có một nhánh chính tạo model khởi đầu cho task tiếp theo. Ba nhánh phụ dùng chung expert của nhóm để đánh giá tại từng bước. Chỉ nhánh chính truyền trọng số sang bước sau.
+
+| Chuỗi | Nhánh đánh giá | Head-to-tail sau hiệu chỉnh | Shuffled sau hiệu chỉnh | Head-to-tail raw | Shuffled raw |
+|---|---|---:|---:|---:|---:|
+| RCM | **Chính · covariance** | **0.555855** | **0.311499** | 0.331010 | 0.279898 |
+| RCM | Expert hiện tại | 0.538954 | 0.163562 | 0.331798 | 0.163915 |
+| RCM | Trung bình 1/(t+1) | 0.535043 | 0.292566 | 0.327723 | 0.261955 |
+| RCM | Fisher đường chéo | 0.534804 | 0.293418 | 0.325342 | 0.264505 |
+| RCM2¹ | **Chính · proxy + giới hạn bước** | 0.615121 | 0.071212 | 0.200674 | 0.071212 |
+| RCM2¹ | Expert hiện tại | 0.606007 | 0.036605 | 0.205866 | 0.036605 |
+| RCM2¹ | Trung bình 1/(t+1) | **0.618837** | 0.072176 | 0.201025 | 0.068771 |
+| RCM2¹ | Fisher đường chéo | 0.608677 | **0.085145** | 0.200639 | 0.077865 |
+
+In đậm điểm sau hiệu chỉnh cao nhất trong từng chuỗi và protocol. RCM thắng cả ba nhánh phụ ở hai protocol. So với OPCM trên TDDI, RCM thấp hơn 0.034361 ở head-to-tail và cao hơn 0.268218 ở shuffled. RCM2 tăng 0.059266 ở head-to-tail so với RCM, nhưng giảm 0.240286 ở shuffled. Ở head-to-tail, riêng nhánh chính RCM2 tăng từ 0.200674 lên 0.615121 sau hiệu chỉnh head. Cần xét cả điểm raw và nhánh trung bình khi đánh giá đóng góp của thuật toán merge.
+
+¹ **RCM2 là kết quả sơ bộ.** Theo [ghi chú về dữ liệu proxy](RCM_NEXT_RUNBOOK.md), lần chạy đầu dùng bảng descriptor có cả test, trong đó 19 thuốc chỉ xuất hiện ở test. Các descriptor này không có nhãn. Cả bốn nhánh dùng chung chuỗi expert nên đều chịu ảnh hưởng. Cần chạy lại RCM2 với bảng train + validation trước khi dùng làm kết quả chính thức. Để đo riêng tác động của giới hạn bước, hai lần chạy bật và tắt giới hạn cần dùng cùng bảng descriptor.
+
+Nguồn đối chiếu là `rcm_results.csv` và `state.json` trong `rcm_review_full.zip` (RCM, `rcm_tddi_two_runs_v1`) và `rcm_review.zip` (RCM2, `rcm2_proxy_covariance_bounded_step_v1`). Hai ZIP này chưa có kết quả R-OPCM hay Proxy bỏ giới hạn bước.
+
 ## Điểm raw (head gốc, chưa áp tau-norm + logit adjustment) của cùng 54 run
 
 <table>

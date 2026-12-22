@@ -25,7 +25,7 @@ from src.data.drug_descriptors import (  # noqa: E402
 )
 
 DEFAULT_OUTDIR = PROJECT_ROOT / "study_assets/drug_descriptor_table"
-DEFAULT_SPLITS = ("train", "validation", "test")
+DEFAULT_SPLITS = ("train", "validation")   # never the test split: its drugs (19 not seen elsewhere) are test inputs
 
 
 def read_batches(path, bare, ex, batch_size):

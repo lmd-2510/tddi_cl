@@ -22,9 +22,10 @@ running() {
 }
 
 descriptor_table() {
-  if [[ ! -f "$TABLE/manifest.json" ]]; then
-    echo "[SETUP] building the drug descriptor table (once)"
-    "$PYTHON" "$PROJECT_ROOT/scripts/build_drug_descriptor_table.py"
+  # A table that includes the test split (older builds) is rebuilt from train+validation.
+  if [[ ! -f "$TABLE/manifest.json" ]] || grep -q '"test"' "$TABLE/manifest.json"; then
+    echo "[SETUP] building the drug descriptor table from train+validation"
+    "$PYTHON" "$PROJECT_ROOT/scripts/build_drug_descriptor_table.py" --force
   fi
 }
 

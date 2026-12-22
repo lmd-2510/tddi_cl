@@ -1,6 +1,8 @@
 # Báo cáo nghiên cứu head: vì sao model merging thua CL trên DDI-CIL
 
-*Cập nhật: 2026-12-06. Backbone DDINet, giao thức head-to-tail, seed 0, ensemble 3 member (stratified 3-fold, fold seed 42).*
+*Chẩn đoán ngày 06/12/2026 trên DDINet, head-to-tail, seed 0, ensemble ba member, stratified 3-fold với fold seed 42. Cập nhật tiến độ ngày 18/12/2026.*
+
+Các số ở mục 4 thuộc thí nghiệm chẩn đoán ban đầu. [Bảng so sánh hiện tại](MACRO_F1_METHOD_BACKBONE_COMPARISON.md) đã có 54 run dùng head hiệu chỉnh cùng các thí nghiệm RCM và RCM2 trên TDDI. Khi trích kết quả chính, dùng CSV của batch đầy đủ vì điểm từ logit đã lưu trong nghiên cứu head có thể lệch nhẹ do độ chính xác số.
 
 Tài liệu này ghi lại toàn bộ những gì đã làm, kết quả đã có, và file nào chứa bằng chứng cho từng kết luận. Mục đích là để mở lại về sau và dùng làm minh chứng khi viết paper.
 
@@ -8,7 +10,7 @@ Tài liệu này ghi lại toàn bộ những gì đã làm, kết quả đã c�
 
 ## 1. Câu hỏi nghiên cứu
 
-Trong bảng `docs/MACRO_F1_METHOD_BACKBONE_COMPARISON.md`, các method model merging (TA, TIES, OPCM, MagMax) chỉ đạt Macro-F1 khoảng 0.20, thấp hơn nhiều so với CL truyền thống ER (0.52). Các method mới (OPCM, MagMax) thậm chí còn tệ hơn.
+Trong bảng lịch sử trên DDINet head-to-tail, Task Arithmetic và TIES đạt Macro-F1 khoảng 0.20, ER đạt 0.52, còn OPCM và MagMax lần lượt đạt 0.004 và 0.217. Nghiên cứu dưới đây kiểm tra vai trò của điểm khởi tạo và cách các lớp cạnh tranh khi dự đoán.
 
 **Mục tiêu:**
 1. Giải thích nguyên nhân.
@@ -25,9 +27,9 @@ Trong bảng `docs/MACRO_F1_METHOD_BACKBONE_COMPARISON.md`, các method model me
 | 2 | Sửa head hậu kỳ: τ-norm, logit adjustment (`head_study`) | ✅ Xong |
 | 2b | Hiệu chỉnh hậu kỳ phong phú hơn: BiC theo task, bias tối ưu Macro-F1 (`head_calibration`) | ✅ Xong: hậu kỳ đã bão hòa |
 | 2c | NCM / prototype / linear probe trên feature (wave `features` + `ncm_study`) | ✅ Xong: head là nút thắt chính |
-| 3 | Chạy chính thức với head đã sửa, thêm hàng mới vào bảng | ⏸ Tạm gác, chờ kết quả 2b và 2c |
-| 4 | Mở rộng: shuffled, T-DDI, MFP, thêm seed | ⏸ Để sau |
-| — | Method mới cho paper | Chờ kết quả 2b và 2c |
+| 3 | Chạy chính thức với head hiệu chỉnh | Hoàn tất 54/54 run |
+| 4 | Mở rộng protocol và backbone | Đủ hai protocol và ba backbone, mới có seed 0 |
+| — | Phương pháp mới | Đã có RCM và kết quả RCM2 sơ bộ trên TDDI |
 
 ## 3. Các quyết định đã chốt
 
@@ -126,7 +128,7 @@ Mục đích: kiểm tra xem sửa head hậu kỳ đã bão hòa chưa. So sán
 4. **Chốt quy tắc hậu kỳ:** τ-norm + logit adjustment, chọn trên validation.
 5. **F1 của tail (task 4–7) sau hậu kỳ chỉ đạt 0.08–0.15.** Hậu kỳ không cứu được tail.
 
-### 4.5 Giai đoạn 2c: NCM / feature (đang chạy)
+### 4.5 Giai đoạn 2c: NCM / feature (đã hoàn tất)
 Mục đích: tail hỏng do **head** hay do **feature**? Merging có làm hỏng representation không?
 
 So sánh trên cùng feature: `learned_head`, `ncm_cosine`, `ncm_centered`, `imprinted_tail`, `linear_probe_balanced`. Các bản oracle dùng dữ liệu train của mọi task, nên chỉ dùng cho **phần phân tích** của paper, không đưa vào bảng chính.
@@ -207,9 +209,6 @@ Các wave hiện có: `wave1`, `head_logits`, `features`. Wave mặc định c�
 - **Độ nhạy theo τ:** đỉnh hẹp, bắt buộc chọn trên validation.
 - **NCM, linear probe và TIL là oracle:** chỉ dùng trong phần phân tích, không đưa vào bảng so sánh chính.
 
-## 8. Việc tiếp theo
-1. ~~Nhận và đọc kết quả 2b và 2c~~ (xong, 2026-12-06).
-2. Kiểm tra bản **hợp lệ** của head tốt: dựng lại head cho backbone merge chỉ từ một bộ nhớ nhỏ (cùng ngân sách với ER), xem đạt được bao nhiêu phần của mức oracle 0.51–0.52.
-3. Chọn hướng cho method mới.
-3. Viết báo cáo tổng hợp cuối cho phần head, làm minh chứng cho paper.
-4. (Tùy chọn) Cập nhật bảng `docs/MACRO_F1_METHOD_BACKBONE_COMPARISON.md`: OPCM-task0 0.2024, MagMax-task0 0.2762.
+## 8. Hướng tiếp theo
+
+Trên DDINet head-to-tail, batch chính ghi nhận OPCM-task0 từ 0.202449 lên 0.421268 và MagMax-task0 từ 0.276163 lên 0.380694 sau hiệu chỉnh. ER đạt 0.521134 ở cả hai cách tính. Việc dựng lại head từ bộ nhớ nhỏ cùng ngân sách với ER vẫn là một câu hỏi mở. Các phép thử đang được chuẩn bị cho nhánh model merging nằm trong [runbook RCM](RCM_NEXT_RUNBOOK.md).
